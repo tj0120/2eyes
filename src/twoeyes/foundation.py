@@ -103,6 +103,7 @@ def align_affine_to_metric(
     mask: np.ndarray | None = None,
     max_samples: int = 30000,
     min_samples: int = 200,
+    robust: bool = True,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """把仿射不变的相对深度对齐到已有度量深度（最小二乘拟合 ``a·s + b ≈ 1/Z_ref``）。
 
@@ -114,6 +115,8 @@ def align_affine_to_metric(
             （Lotus 属于这一类，拟合出的 a 可能为负）；``False`` 表示先取 ``1/pred`` 再拟合
             （适合数值与深度 Z 本身成仿射关系的情形）。
         mask: 可选的有效区域掩码（在参考深度有效的基础上再取交集）
+        robust: 为 True 时用 RANSAC（深度相对残差 10% 内点为内点）+ 内点最小二乘精修，
+            抑制离群像素（强反光、玻璃、天空、运动边缘等），对中位/平均误差通常更稳。
 
     Returns:
         ``(metric_depth_m, info)``；无法拟合抛 :class:`TwoEyesError`。
@@ -149,13 +152,60 @@ def align_affine_to_metric(
     except np.linalg.LinAlgError as exc:  # pragma: no cover - 极端数值
         raise TwoEyesError(f"深度对齐失败：{exc}") from exc
     a, b = float(a), float(b)
+    iterations = 0
+    inlier_count = int(x.size)
+    if robust and x.size > 8:
+        # RANSAC：两两采样拟合直线，按“深度相对残差”阈值 10% 统计内点，再在内点上最小二乘精修。
+        # 能同时抵抗目标值离群（参考深度错误）与高杠杆离群（预测值异常）两类污染。
+        rng = np.random.default_rng(0)
+        rel_target = np.maximum(np.abs(y), 1e-9)
+        best_inliers: np.ndarray | None = None
+        best_count = -1
+        for iterations in range(1, 257):
+            i, j = int(rng.integers(0, x.size)), int(rng.integers(0, x.size))
+            if i == j:
+                continue
+            dx = x[i] - x[j]
+            if abs(dx) < 1e-12:
+                continue
+            a_try = (y[i] - y[j]) / dx
+            b_try = y[i] - a_try * x[i]
+            if not (np.isfinite(a_try) and np.isfinite(b_try)):
+                continue
+            resid = np.abs(a_try * x + b_try - y) / rel_target
+            inliers = resid < 0.1
+            count = int(inliers.sum())
+            if count > best_count:
+                best_count = count
+                best_inliers = inliers
+        if best_inliers is not None and best_count >= max(4, int(0.2 * x.size)):
+            try:
+                coef, *_ = np.linalg.lstsq(design[best_inliers], y[best_inliers], rcond=None)
+                a_new, b_new = float(coef[0]), float(coef[1])
+                if np.isfinite(a_new) and np.isfinite(b_new):
+                    a, b = a_new, b_new
+                    # 二次精修：用精修后的模型重新选内点并再拟合一次
+                    resid2 = np.abs(a * x + b - y) / rel_target
+                    inliers2 = resid2 < 0.1
+                    if int(inliers2.sum()) >= max(4, best_count // 2):
+                        coef2, *_ = np.linalg.lstsq(design[inliers2], y[inliers2], rcond=None)
+                        a, b = float(coef2[0]), float(coef2[1])
+                        inlier_count = int(inliers2.sum())
+                    else:
+                        inlier_count = best_count
+            except np.linalg.LinAlgError:  # pragma: no cover - 极端数值
+                iterations = 0
+                inlier_count = int(x.size)
     if not (np.isfinite(a) and np.isfinite(b)) or abs(a) < 1e-12:
         raise TwoEyesError("深度对齐失败：无法拟合有效的尺度参数")
     disp = a * signal + b
     depth = np.zeros_like(pred, dtype=np.float32)
     ok = np.isfinite(disp) & (disp > 1e-6)
     depth[ok] = (1.0 / disp[ok]).astype(np.float32)
-    return depth, {"a": a, "b": b, "samples": int(flat_idx.size)}
+    return depth, {
+        "a": a, "b": b, "samples": int(flat_idx.size),
+        "inliers": int(inlier_count), "iterations": int(iterations), "robust": bool(robust),
+    }
 
 
 # --------------------------------------------------------------------------- #

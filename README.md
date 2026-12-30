@@ -9,6 +9,7 @@
 > 纯 Python + OpenCV，标准库实现的 Web 服务，无硬件也能用内置合成场景一键体验。
 > v0.2 起还支持 **Orbbec Astra（初代）结构光深度相机** 作为原生深度源（OpenNI2，可选）。
 > v0.3 起集成 **AI 深度模型**：Apple **Depth Pro 2**（单目度量深度）、**LingBot-Depth**（深度补全/增强）与 **Lotus**（扩散式仿射深度，可自动对齐到 Depth Pro 2 的度量尺度）。
+> v0.4 起提供科研用的 **`2eyes bench` 评测工具**、**异步深度增强**（慢模型不拖累预览帧率）、**RANSAC 稳健尺度对齐**与可调参数；原理、实测与优化记录见 [docs/ai-depth-models.md](docs/ai-depth-models.md)。
 
 ![2eyes Web 实时预览界面](docs/screenshot.png)
 
@@ -46,7 +47,8 @@
   - **Apple Depth Pro 2**（`--source mono --mono-model depthpro2-s/b/l/h`）：任意**单个** RGB 摄像头即可输出米制深度，自动估计焦距，Apple Silicon MPS 可用（M4 Pro 上 S 模型约 0.07–0.10 s/帧）；权重许可为 Apple AMLR（仅科研/非商业）。
   - **LingBot-Depth**（`--refine lingbot`）：对 Astra / 双摄 / demo / 单目 AI 的米制深度做补全与边缘增强（RGB + 原始深度 → 完整深度），面向玻璃、镜面、大面积空洞场景；默认使用当前公开的最新权重 v0.5（Apache-2.0）。
   - **Lotus**（`--source mono --mono-model lotus --align-model depthpro2-s`）：扩散式单目深度（**非 Apple 项目**），输出仿射不变深度，每帧用 Depth Pro 2 作度量锚点做最小二乘尺度对齐后得到米制深度。
-- **可测试**：137 项 pytest 测试，覆盖标定求解、深度精度、点云、测距、管线、HTTP API、CLI、Astra 原生深度与 AI 深度模型集成；GitHub Actions 在 Python 3.10 / 3.11 / 3.12 上运行。
+- **科研评测与优化（v0.4）**：`2eyes bench` 以传感器原始深度为参考，在相同帧上对比各后端的 AbsRel / RMSE / δ1 / 中位误差 / 覆盖率 / 空洞补全 / 延迟并输出 JSON；异步增强让 `--refine lingbot` 保持约 29 fps 的预览帧率（旧版同步阻塞约 0.45 fps），增强失败不影响预览；RANSAC 对齐把 Lotus→Depth Pro 2 的尺度拟合中位误差从 7.3% 降到 5.5%（真实室内帧）；支持 `--lingbot-level`、`--lotus-res` 等速度/精度折中参数。详见 [docs/ai-depth-models.md](docs/ai-depth-models.md)。
+- **可测试**：147 项 pytest 测试，覆盖标定求解、深度精度、点云、测距、管线、HTTP API、CLI、Astra 原生深度、AI 深度模型集成与 bench 评测工具；GitHub Actions 在 Python 3.10 / 3.11 / 3.12 上运行。
 
 ## 系统架构
 
@@ -337,6 +339,7 @@ pip install --no-deps -e ./lingbot-depth          # 需要已安装 torch、hugg
 - 权重自动下载（默认 `robbyant/lingbot-depth-pretrain-vitl-14-v0.5`，1.28 GB）；`--lingbot-model` 可指定 HuggingFace 仓库 ID、本地 `model.pt` 或目录（例如未来 LingBot-Depth 2.0 权重、或稀疏深度特化的 `lingbot-depth-postrain-dc-vitl14`）。
 - **MPS/CPU 兼容**：官方代码在“嵌套张量”注意力路径依赖 xFormers（仅 CUDA）。2eyes 自动以等价的 `enable_depth_mask=False` 路径调用，MPS 与 CPU 均可运行，无需安装 xFormers。
 - 实测（M4 Pro，Astra 640×480）：原始深度有效 47.8%（玻璃窗、暗部等大片空洞）→ LingBot-Depth v0.5 补全后 **100% 有效**，表面连续；但 ViT-L 在 MPS 上较慢（约 **0.4 fps / 2–5 s 每帧**，受 `resolution_level` 与硬件影响，M4 Pro 上 level 3–9 约 2.7–5.6 s/帧）。需要实时帧率请使用 NVIDIA GPU，或仅对关键帧/离线数据运行增强。
+- **异步增强（CLI 默认）**：`--refine lingbot` 在 `run`/`serve` 中会让采集与预览按采集帧率运行（实测约 **28.7 fps**），增强在独立线程处理最新一帧（旧请求自动丢弃、不积压），完成后再附加到后续帧；增强出错只写入 `status.refine_error`，不会中断预览。`/api/status` 新增 `refine_async`、`refined_frames`、`refine_error`。可用 `--lingbot-level 3~9` 调节速度/质量（MPS 上 level 5 约 3 s/帧）。
 - 若环境设置了 `HF_HUB_OFFLINE=1` 或不可达的 `HF_ENDPOINT` 导致下载失败，请先 `unset HF_HUB_OFFLINE`（或配置 `HF_ENDPOINT=https://hf-mirror.com`）后重试；也可手动下载 `model.pt` 并用 `--lingbot-model /path/to/model.pt`。
 
 ### 3. Lotus：扩散式单目深度（仿射不变）+ 度量锚点
@@ -353,12 +356,35 @@ pip install --no-deps -e /path/to/2eyes                     # 或设置 PYTHONPA
 
 - 依赖版本提示：Lotus 官方 `pipeline.py` 基于 diffusers 0.28 / transformers 4.40 编写；已验证可用的较新组合为 **torch 2.5.1 + torchvision 0.20.1 + diffusers 0.35.2 + transformers 4.57.3 + accelerate 1.10.1**。它与 Depth Pro 2（要求 torch ≥ 2.7）的依赖可能冲突，建议为 Lotus 使用独立环境（`--align-model` 的锚点模型需在同一进程中可用）。本项目的 CI 不安装这些可选重依赖，Lotus 相关重型测试会自动跳过。
 - MPS 兼容：Lotus 预处理里的双线性抗锯齿上采样在部分 torch 版本的 MPS 上未实现；`twoeyes.foundation` 会自动设置 `PYTORCH_ENABLE_MPS_FALLBACK=1`，失败时回退 CPU 重试。
-- 实测（M4 Pro MPS + torch 2.5.1）：首次约 13 s，之后约 **4 s/帧**（640×480）；与 Depth Pro 2 锚点在同一室内场景的中位相对误差约 **7%**（远处玻璃窗低估更明显），说明它作为“结构补充/对比后端”可用，但精度受场景影响。
+- 实测（M4 Pro MPS + torch 2.5.1）：首次约 13 s，之后约 **4–7 s/帧**（640×480）；对齐使用 RANSAC（10% 深度相对残差内点 + 内点最小二乘精修），在同一室内帧上把中位相对误差从普通最小二乘的 **7.3%** 降到 **5.5%**（远处玻璃窗低估更明显）。`--lotus-res 384` 可降低处理分辨率换取速度。
 - 若不提供度量锚点（`--align-model none`），Lotus 无法给出米制测距，2eyes 会直接给出明确报错。
 
 ### 4. 状态字段与接口变化
 
-`/api/status` 新增：`model`（单目模型名，如 `depthpro2-s`、`lotus + depthpro2-s`）、`refiner`（`lingbot` 或 `null`）、`refiner_model`（如 `lingbot-depth-pretrain-vitl-14-v0.5`）。单目模式 `source` 与 `mode` 为 `"mono"`、`native_depth: true`、`baseline_m: null`、`calibrated: true`（内参由模型焦距动态更新）；`/api/measure` 直接基于米制深度图计算。
+`/api/status` 新增：`model`（单目模型名，如 `depthpro2-s`、`lotus + depthpro2-s`）、`refiner`（`lingbot` 或 `null`）、`refiner_model`（如 `lingbot-depth-pretrain-vitl-14-v0.5`），以及 v0.4 的 `refine_async`、`refined_frames`、`refine_error`。单目模式 `source` 与 `mode` 为 `"mono"`、`native_depth: true`、`baseline_m: null`、`calibrated: true`（内参由模型焦距动态更新）；`/api/measure` 直接基于米制深度图计算。
+
+### 5. 科研评测与实测摘要（v0.4）
+
+```bash
+# 采集 8 帧 Astra 参考数据（含彩色画面，请勿提交到公开仓库），然后评测多个后端
+2eyes bench --capture 8 --data /tmp/2eyes-eval \
+  --models raw,depthpro2-s,depthpro2-b,lingbot,lingbot+depthpro2-s --json /tmp/bench.json
+
+# Lotus 需在能同时导入 depth_pro_2 的环境中运行；或用 --lotus-repo 指定官方仓库
+2eyes bench --data /tmp/2eyes-eval --models lotus+depthpro2-s --lotus-repo /path/to/Lotus
+```
+
+本机实测摘要（Apple M4 Pro / MPS，8 帧真实 Astra 室内场景，参考=Astra 原始深度，有效 0.3–8 m）：
+
+| 后端 | 延迟均值 | AbsRel | δ1 | 中位相对误差 | 预测覆盖 | 参考空洞处预测有效 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| depthpro2-s | 72 ms | 0.272 | 0.330 | 23.1% | 99.1% | 98.4% |
+| depthpro2-b | 141 ms | 0.212 | 0.529 | 19.1% | 98.5% | 97.2% |
+| lingbot（增强 Astra） | 2123 ms | 0.036 | 0.972 | 1.1% | 100.0% | 100.0% |
+| lingbot+depthpro2-s | 2223 ms | 0.275 | 0.314 | 23.4% | 99.1% | 98.3% |
+| lotus+depthpro2-s（对齐） | ~5.5 s + 72 ms | 0.270 | 0.387 | 22.6% | 94.0% | 93.9% |
+
+> 参考深度是传感器测量而非真值（近景 <0.6 m、玻璃/远窗无效），精度差异包含传感器系统误差；LingBot 的“精度”高是因为它被引导贴合输入 Astra 深度。完整的指标定义、解读、优化细节与后续研究方向见 **[docs/ai-depth-models.md](docs/ai-depth-models.md)**。
 
 ## 命令行参考
 
@@ -371,6 +397,7 @@ pip install --no-deps -e /path/to/2eyes                     # 或设置 PYTHONPA
   run         OpenCV 实时窗口（双目 + 深度 + 点击测距 + 录像）
   serve       Web 实时预览界面（MJPEG + 点击测距 + 录像/快照 API）
   depth       离线处理一对已标定图像：输出深度伪彩图与 PLY 点云
+  bench       AI 深度模型评测：精度 / 覆盖率 / 延迟（--data 目录或 --capture 现场采集）
 ```
 
 常用参数（`run` 与 `serve` 共用）：
@@ -398,6 +425,10 @@ pip install --no-deps -e /path/to/2eyes                     # 或设置 PYTHONPA
 | `--lotus-repo DIR` / `--lotus-model ID` | 环境变量 `LOTUS_REPO` / `jingheya/lotus-depth-d-v1-0` | Lotus 官方仓库目录与权重 |
 | `--refine {none,lingbot}` | `none` | 深度增强模型：`lingbot` 启用 LingBot-Depth 补全/细化 |
 | `--lingbot-model PATH_OR_ID` | `robbyant/lingbot-depth-pretrain-vitl-14-v0.5` | LingBot-Depth 权重（HF 仓库 ID、本地 model.pt 或目录；2.0 权重发布后可指向它） |
+| `--lingbot-level 3..9` | `9` | LingBot-Depth 分辨率等级，越低越快（MPS 建议 5 左右） |
+| `--lotus-res N` | `0`（自动约 768） | Lotus 处理分辨率，如 `384` 更快、细节略降 |
+
+`bench` 选项：`--data DIR`、`--capture N`、`--models a,b,c`、`--anchor`、`--max-frames`、`--focal`、`--min-depth`、`--max-depth`、`--json OUT`、`--no-warmup`。
 
 `serve` 额外参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8737`）、`--record-dir`（默认 `recordings`）、`--jpeg-quality`（30~95，默认 80）、`--verbose`。
 
@@ -594,14 +625,16 @@ src = MonocularSource(camera_index=0, model="lotus", model_kwargs={"lotus_repo":
 │   ├── demo.py           # 合成双目演示场景与内置标定
 │   ├── astra.py          # Orbbec Astra 原生深度源（OpenNI2，可选）
 │   ├── foundation.py     # AI 深度模型：Depth Pro 2 / LingBot-Depth / Lotus + 单目数据源
+│   ├── benchmark.py      # AI 深度模型评测（指标、数据集采集、run_benchmark）
 │   ├── cli.py            # 2eyes 命令行
 │   ├── errors.py         # 异常类型
 │   └── static/           # Web 前端（index.html / style.css / app.js）
-├── tests/                # 137 项 pytest 测试
+├── tests/                # 147 项 pytest 测试
 ├── examples/             # 可运行示例
 ├── docs/screenshot.png   # Web 界面截图（双摄 / 演示模式）
 ├── docs/astra-screenshot.png  # Web 界面截图（Astra 原生深度模式）
 ├── docs/mono-screenshot.png   # Web 界面截图（单目深度 AI：Apple Depth Pro 2-S）
+├── docs/ai-depth-models.md    # 科研笔记：AI 模型原理、实测数据、优化记录与复现
 ├── .github/workflows/    # GitHub Actions CI
 ├── pyproject.toml
 ├── LICENSE               # MIT
@@ -620,7 +653,8 @@ pytest -q
 - 测试全部使用合成数据与随机端口上的本地 HTTP 服务，**不需要真实摄像头**。
 - 覆盖内容：合成棋盘格检测与标定精度（基线误差 < 2 mm）、SGBM/BM 恒定视差平面精度、demo 场景深度（球 0.6 m / 墙 1.6 m）、点云过滤与 PLY 格式、测距与无效原因、管线录像/设置/错误处理、HTTP API 与 MJPEG 流、CLI 端到端；Astra 原生深度模式（内参、原生深度测距、合成原生帧管线与 Web API、OpenNI2 路径解析、缺依赖报错）。
 - 真实 Astra 硬件的烟测（`test_real_astra_smoke`）在缺少 `openni` 绑定、OpenNI2 运行时或相机时自动跳过，因此 CI 与无硬件环境不受影响。
-- AI 深度模型（`tests/test_foundation.py`）：仿射尺度对齐、模型工厂、缺依赖报错、假估计器 + 假相机的单目源（含 Lotus 对齐路径）、管线 `mono` 源与 LingBot 增强（原生/立体两种管线）、CLI 参数；真实模型烟测（Depth Pro 2 / LingBot / Lotus）在缺少依赖、权重或环境时自动跳过。本机实测 136 passed + 1 skipped（Lotus 重型测试因工作区虚拟环境未装 diffusers 而跳过；已在独立 conda 环境手动验证）。
+- AI 深度模型（`tests/test_foundation.py`）：仿射尺度对齐（含 RANSAC 离群值鲁棒性）、模型工厂、缺依赖报错、假估计器 + 假相机的单目源（含 Lotus 对齐路径）、管线 `mono` 源与 LingBot 增强（原生/立体/异步三种管线、增强失败隔离）、CLI 参数；真实模型烟测（Depth Pro 2 / LingBot / Lotus）在缺少依赖、权重或环境时自动跳过。
+- 评测工具（`tests/test_benchmark.py`）：指标计算、数据集读写、`run_benchmark`（raw/未知后端/缺依赖）、假源采集、`2eyes bench` CLI 与 JSON 输出。本机实测 146 passed + 1 skipped（共 147 项；Lotus 重型测试因工作区虚拟环境未装 diffusers 而跳过，已在独立 conda 环境手动验证）。
 - `.github/workflows/ci.yml` 在 Python 3.10 / 3.11 / 3.12 上运行 `pytest -q`（使用 `opencv-python-headless`）。
 
 欢迎参与贡献，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
@@ -642,6 +676,9 @@ pytest -q
 - [x] Orbbec Astra 初代原生深度源（OpenNI2，`--source astra`）
 - [x] AI 深度模型：Apple Depth Pro 2 单目度量深度、LingBot-Depth 深度增强、Lotus 仿射深度 + 尺度对齐
 - [ ] LingBot-Depth 2.0 权重发布后的一键切换与基准（接口已预留 `--lingbot-model`）
+- [x] `2eyes bench` 评测工具、异步深度增强、RANSAC 稳健尺度对齐、可调参数（v0.4）
+- [ ] Depth Pro 2 `stream(mode="unbuffered")` 时序推理接入，提升视频/实时帧间一致性
+- [ ] Depth Pro 2 输出与传感器度量尺度的逐帧对齐融合（稠密 + 度量一致性）
 - [ ] 离线视频文件 / 视频对处理
 - [ ] Web 界面增加点云预览（Three.js）
 - [ ] WLS 之外更多视差后处理（引导滤波、置信度图）

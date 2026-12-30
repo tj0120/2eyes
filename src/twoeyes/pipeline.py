@@ -60,6 +60,7 @@ class LivePipeline:
         colormap: str = "turbo",
         max_depth_m: float | None = None,
         refiner: Any = None,
+        refine_async: bool = False,
     ) -> None:
         if colormap not in COLORMAPS:
             raise TwoEyesError(f"不支持的 colormap：{colormap!r}（可选：{', '.join(COLORMAPS)}）")
@@ -68,6 +69,14 @@ class LivePipeline:
         #: 可选深度增强模型（如 LingBot-Depth）：对每帧深度图做补全/细化
         self.refiner = refiner
         self.refined_depth = refiner is not None
+        #: 异步增强：预览/测距循环按采集帧率发布（先用原始深度），增强线程在后台处理最新一帧，
+        #: 完成后自动附加到后续帧上；避免慢模型（如 LingBot-Depth 在 MPS 上）把预览拖到 <1 fps。
+        self.refine_async = bool(refine_async and refiner is not None)
+        self._refine_request: tuple[np.ndarray, DepthResult, Calibration] | None = None
+        self._refined_result: DepthResult | None = None
+        self._refine_thread: threading.Thread | None = None
+        self._refine_error: str | None = None
+        self._refine_count = 0
         #: 原生深度源（如 Orbbec Astra / 单目 AI 深度源）直接提供深度图，跳过校正与立体匹配
         self.native_depth = bool(getattr(source, "native_depth", False))
         if self.native_depth and calibration is None:
@@ -122,6 +131,9 @@ class LivePipeline:
         self._started_at = time.monotonic()
         if self.refiner is not None:
             self.refiner.load()
+        if self.refine_async and self.refiner is not None:
+            self._refine_thread = threading.Thread(target=self._refine_loop, name="2eyes-refiner", daemon=True)
+            self._refine_thread.start()
         self.source.start()
         self._thread = threading.Thread(target=self._run, name="2eyes-pipeline", daemon=True)
         self._thread.start()
@@ -129,10 +141,16 @@ class LivePipeline:
 
     def close(self) -> None:
         self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
         thread = self._thread
         self._thread = None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        refine_thread = self._refine_thread
+        self._refine_thread = None
+        if refine_thread is not None and refine_thread is not threading.current_thread():
+            refine_thread.join(timeout=2.0)
         try:
             self.stop_recording()
         except Exception:
@@ -184,6 +202,42 @@ class LivePipeline:
                 self._write_record_locked(processed)
                 self._cond.notify_all()
 
+    def _submit_refine(self, color: np.ndarray, depth: DepthResult, calibration: Calibration) -> None:
+        """提交最新一帧给增强线程（若上一帧尚未处理会被覆盖 —— 总是增强最新画面）。"""
+        with self._cond:
+            self._refine_request = (color, depth, calibration)
+            self._cond.notify_all()
+
+    def _refine_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._cond:
+                while self._refine_request is None and not self._stop.is_set():
+                    self._cond.wait(0.2)
+                request = self._refine_request
+                self._refine_request = None
+            if request is None:
+                continue
+            color, depth, calibration = request
+            try:
+                refined = self.refiner.refine(color, depth.depth, calibration)
+                refined_arr = np.asarray(refined, dtype=np.float32)
+                refined_valid = np.isfinite(refined_arr) & (refined_arr > 0.0)
+                result = DepthResult(
+                    disparity=np.zeros(refined_arr.shape, dtype=np.float32),
+                    depth=np.where(refined_valid, refined_arr, 0.0).astype(np.float32),
+                    valid=refined_valid,
+                )
+            except Exception as exc:  # 增强失败不拖垮预览：记录错误，继续使用原始深度
+                with self._cond:
+                    self._refine_error = f"深度增强失败：{exc}"
+                    self._cond.notify_all()
+                continue
+            with self._cond:
+                self._refined_result = result
+                self._refine_count += 1
+                self._refine_error = None
+                self._cond.notify_all()
+
     def _process(self, frame: Any) -> ProcessedFrame:
         if self.native_depth:
             left = frame.color
@@ -204,19 +258,27 @@ class LivePipeline:
                 left, right = self.rectifier.rectify(left, right)
             depth = self.depth_engine.compute(left, right) if self.depth_engine is not None else None
         if self.refiner is not None and depth is not None:
-            try:
-                refined = self.refiner.refine(left, depth.depth, self.calibration)
-            except TwoEyesError:
-                raise
-            except Exception as exc:
-                raise TwoEyesError(f"深度增强失败：{exc}") from exc
-            refined = np.asarray(refined, dtype=np.float32)
-            refined_valid = np.isfinite(refined) & (refined > 0.0)
-            depth = DepthResult(
-                disparity=np.zeros(refined.shape, dtype=np.float32),
-                depth=np.where(refined_valid, refined, 0.0).astype(np.float32),
-                valid=refined_valid,
-            )
+            if self.refine_async:
+                # 先把原始深度帧交给增强线程，再（如有）附加上一次增强的最新结果
+                self._submit_refine(left, depth, self.calibration)
+                with self._lock:
+                    latest_refined = self._refined_result
+                if latest_refined is not None and self.depth_enabled:
+                    depth = latest_refined
+            else:
+                try:
+                    refined = self.refiner.refine(left, depth.depth, self.calibration)
+                except TwoEyesError:
+                    raise
+                except Exception as exc:
+                    raise TwoEyesError(f"深度增强失败：{exc}") from exc
+                refined = np.asarray(refined, dtype=np.float32)
+                refined_valid = np.isfinite(refined) & (refined > 0.0)
+                depth = DepthResult(
+                    disparity=np.zeros(refined.shape, dtype=np.float32),
+                    depth=np.where(refined_valid, refined, 0.0).astype(np.float32),
+                    valid=refined_valid,
+                )
         now = time.monotonic()
         if self._last_time is not None and now > self._last_time:
             inst = 1.0 / (now - self._last_time)
@@ -461,6 +523,9 @@ class LivePipeline:
                 "model": getattr(self.source, "model_label", None),
                 "refiner": getattr(self.refiner, "name", None) if self.refiner is not None else None,
                 "refiner_model": getattr(self.refiner, "model_label", None) if self.refiner is not None else None,
+                "refine_async": bool(self.refine_async),
+                "refine_error": self._refine_error,
+                "refined_frames": int(self._refine_count),
                 "calibrated": calib is not None,
                 "depth_enabled": bool(self.depth_enabled),
                 "width": int(calib.image_size[0]) if calib is not None else (int(frame.left.shape[1]) if frame is not None else 0),

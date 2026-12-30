@@ -166,6 +166,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_depth.add_argument("--measure", default=None, metavar="U,V", help="额外测量左目校正图某个像素的距离，如 320,240")
     p_depth.set_defaults(func=_cmd_depth)
 
+    # ---- bench（AI 深度模型评测） --------------------------------------- #
+    p_bench = sub.add_parser(
+        "bench",
+        help="AI 深度模型评测：精度 / 覆盖率 / 延迟（以已有度量深度为参考）",
+        description="用已有度量深度（如 Astra 原始深度）作参考，在相同帧上比较 Depth Pro 2 / LingBot-Depth / Lotus 的精度、覆盖率与推理延迟。",
+    )
+    p_bench.add_argument("--data", default=None, help="评测数据目录（*_color.png + *_depth.npy）；与 --capture 联用时为输出目录")
+    p_bench.add_argument("--capture", type=int, default=0, help="先从 Astra 采集 N 帧到 --data 目录（需要 Astra 相机，参考数据含彩色画面请勿公开）")
+    p_bench.add_argument("--models", default="raw,depthpro2-s,lingbot,lingbot+depthpro2-s",
+                         help="逗号分隔的评测后端：raw、depthpro2-s/b/l/h、lingbot、lingbot+depthpro2-s、lotus、lotus+depthpro2-s")
+    p_bench.add_argument("--anchor", default=DEFAULT_ALIGN_MODEL, help="仿射模型（Lotus）的度量锚点模型（默认 depthpro2-s）")
+    p_bench.add_argument("--lingbot-model", default=None, help="LingBot-Depth 权重（HF ID / 本地 model.pt / 目录）")
+    p_bench.add_argument("--lotus-repo", default=None, help="EnVision-Research/Lotus 仓库目录")
+    p_bench.add_argument("--lotus-model", default=None, help="Lotus 权重（HF ID / 本地目录）")
+    p_bench.add_argument("--max-frames", type=int, default=None, help="最多评测的帧数")
+    p_bench.add_argument("--focal", type=float, default=520.0, help="构造内参用的焦距（像素，默认 520；只影响点云/斜向误差，不影响 Z）")
+    p_bench.add_argument("--min-depth", type=float, default=0.3, help="评测有效深度下限（米，默认 0.3）")
+    p_bench.add_argument("--max-depth", type=float, default=8.0, help="评测有效深度上限（米，默认 8.0）")
+    p_bench.add_argument("--no-warmup", action="store_true", help="不做首次预热（首帧计时包含算子编译）")
+    p_bench.add_argument("--json", dest="json_out", default=None, help="把逐帧与汇总结果写入 JSON 文件")
+    p_bench.set_defaults(func=_cmd_bench)
+
     return parser
 
 
@@ -202,6 +224,10 @@ def _add_source_args(p: argparse.ArgumentParser) -> None:
                    help="深度增强模型：lingbot = LingBot-Depth 深度补全/细化（作用于 Astra / 双摄 / demo / mono 的米制深度）")
     g.add_argument("--lingbot-model", default=None,
                    help="LingBot-Depth 权重：HF 仓库 ID、本地 model.pt 或目录；默认 v0.5（2.0 权重公开后可指向其检查点）")
+    g.add_argument("--lingbot-level", type=int, default=9,
+                   help="LingBot-Depth 分辨率等级 3~9（越高越精细也越慢；默认 9；MPS 上建议 5 左右折中）")
+    g.add_argument("--lotus-res", type=int, default=0,
+                   help="Lotus 处理分辨率（像素；0=自动约 768；如 384 更快，细节略降）")
 
 
 def _add_depth_args(p: argparse.ArgumentParser) -> None:
@@ -243,7 +269,12 @@ def _build_source_and_calibration(args: argparse.Namespace) -> tuple[Any, Calibr
         model_name = str(args.mono_model).strip().lower()
         model_kwargs: dict[str, Any] = {}
         if model_name in ("lotus", "lotus-depth"):
-            model_kwargs = {"lotus_repo": getattr(args, "lotus_repo", None), "model_id": getattr(args, "lotus_model", None)}
+            lotus_res = int(getattr(args, "lotus_res", 0) or 0)
+            model_kwargs = {
+                "lotus_repo": getattr(args, "lotus_repo", None),
+                "model_id": getattr(args, "lotus_model", None),
+                "processing_res": lotus_res if lotus_res > 0 else None,
+            }
         source = MonocularSource(
             camera_index=int(args.left), camera_config=camera_cfg,
             model=model_name, model_kwargs=model_kwargs,
@@ -456,6 +487,7 @@ def _build_pipeline(args: argparse.Namespace) -> LivePipeline:
             "lingbot",
             model_id=getattr(args, "lingbot_model", None),
             max_depth_m=float(args.max_depth),
+            resolution_level=int(getattr(args, "lingbot_level", 9)),
         )
     return LivePipeline(
         source, calib, depth_cfg,
@@ -463,6 +495,8 @@ def _build_pipeline(args: argparse.Namespace) -> LivePipeline:
         colormap=str(args.colormap),
         max_depth_m=float(args.max_depth),
         refiner=refiner,
+        # 预览/测距按采集帧率运行，增强在后台线程处理最新一帧（慢模型不再拖累画面帧率）
+        refine_async=refiner is not None,
     )
 
 
@@ -566,6 +600,47 @@ def _cmd_depth(args: argparse.Namespace) -> int:
             raise TwoEyesError("--measure 格式应为 U,V，例如 320,240") from exc
         measurement = measure_pixel(result, calib, u, v, max_depth_m=float(args.max_depth))
         print("测距：  " + json.dumps(measurement.to_dict(), ensure_ascii=False))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# bench（AI 深度模型评测）
+# --------------------------------------------------------------------------- #
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from .benchmark import capture_eval_dataset, format_benchmark_table, load_eval_dataset, run_benchmark
+
+    data_dir = Path(args.data) if args.data else None
+    if int(args.capture) > 0:
+        if data_dir is None:
+            raise TwoEyesError("--capture 需要同时用 --data 指定参考数据目录")
+        print(f"从 Astra 采集 {args.capture} 帧参考数据（RGB + 原始深度）→ {data_dir}")
+        saved, elapsed = capture_eval_dataset(data_dir, frames=int(args.capture))
+        print(f"已保存 {saved} 帧（{elapsed:.1f}s）。注意：参考数据含彩色画面，请勿提交到公开仓库。")
+    if data_dir is None:
+        raise TwoEyesError("请用 --data 指定评测目录（*_color.png + *_depth.npy），或用 --capture N --data DIR 现场采集")
+    frames = load_eval_dataset(data_dir, max_frames=args.max_frames)
+    models = [m.strip() for m in str(args.models).split(",") if m.strip()]
+    print(f"评测 {len(frames)} 帧 · 后端：{', '.join(models)} · 有效深度范围 {args.min_depth}–{args.max_depth} m（参考=传感器原始深度）")
+    results = run_benchmark(
+        frames, models,
+        anchor=args.anchor,
+        lingbot_model=args.lingbot_model,
+        lotus_repo=args.lotus_repo,
+        lotus_model=args.lotus_model,
+        min_depth_m=float(args.min_depth),
+        max_depth_m=float(args.max_depth),
+        focal_px=float(args.focal),
+        warmup=not bool(args.no_warmup),
+    )
+    print(format_benchmark_table(results))
+    if args.json_out:
+        out = Path(args.json_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            json.dumps({"frames": [f.name for f in frames], "models": models, "results": results}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        print(f"JSON 结果已写入：{out}")
     return 0
 
 

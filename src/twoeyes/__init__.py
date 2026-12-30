@@ -12,11 +12,12 @@
     twoeyes.demo         合成双目场景（无硬件演示 / 测试）
     twoeyes.astra        Orbbec Astra 原生深度源（可选，OpenNI2，结构光深度相机）
     twoeyes.foundation   AI 深度模型：Depth Pro 2 单目度量深度、LingBot-Depth 深度增强、Lotus 仿射深度
+    twoeyes.benchmark    AI 深度模型评测（精度 / 覆盖率 / 延迟）与参考数据采集
     twoeyes.viewer       OpenCV 实时窗口
     twoeyes.server       Web 实时预览服务（MJPEG + JSON API）
     twoeyes.cli          命令行入口 ``2eyes``
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = ["__version__"]

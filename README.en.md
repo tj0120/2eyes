@@ -9,6 +9,7 @@
 > Pure Python + OpenCV, with a standard-library web server and a built-in synthetic demo scene that needs no hardware.
 > v0.2 also supports the original **Orbbec Astra** structured-light camera as a native depth source via OpenNI2 (optional).
 > v0.3 adds optional **AI depth models**: Apple **Depth Pro 2** (monocular metric depth), **LingBot-Depth** (depth completion / refinement) and **Lotus** (diffusion-based affine depth, automatically aligned to Depth Pro 2's metric scale).
+> v0.4 adds research tooling: `2eyes bench` (accuracy / coverage / latency evaluation), asynchronous depth refinement (slow models no longer throttle the preview), RANSAC-robust affine alignment and tuning knobs. See [docs/ai-depth-models.md](docs/ai-depth-models.md) for principles, measurements and optimisation notes.
 
 ![2eyes web UI](docs/screenshot.png)
 
@@ -27,7 +28,8 @@
 - **Demo source** — synthetic 640×480 stereo scene (textured wall at 1.6 m, moving ball at 0.6 m) with matching built-in calibration.
 - **Orbbec Astra native depth (optional)** — reads the 640×480@30fps depth stream and registered color stream of the original Astra over OpenNI2; **no checkerboard calibration and no stereo matching**. `--source astra` plugs straight into the live window, Web UI, click-to-measure, point clouds and recording; the UI switches to a two-panel color + depth layout. See [Orbbec Astra (optional)](#orbbec-astra-native-depth-optional).
 - **AI depth models (optional)** — **Apple Depth Pro 2** (`--source mono --mono-model depthpro2-s/b/l/h`): a single RGB camera gives metric depth, focal length is estimated automatically, works on Apple Silicon MPS (~0.07–0.10 s/frame for S on an M4 Pro); weights are under Apple's research-only AMLR licence. **LingBot-Depth** (`--refine lingbot`): completes and refines metric depth from RGB + raw depth (Astra, stereo, demo or mono), default public checkpoint v0.5 (Apache-2.0). **Lotus** (`--source mono --mono-model lotus --align-model depthpro2-s`): diffusion-based affine-invariant depth (a separate project, not Apple's), aligned per frame to Depth Pro 2 as a metric anchor.
-- **Tested** — 137 pytest tests covering calibration, depth accuracy, point clouds, measurement, pipeline, HTTP API, CLI, Astra native depth and the AI model integrations; GitHub Actions matrix for Python 3.10 / 3.11 / 3.12.
+- **Evaluation & optimisation (v0.4)** — `2eyes bench` compares backends against sensor reference depth on identical frames (AbsRel, RMSE, δ1, median error, coverage, hole filling, latency, JSON output); asynchronous refinement keeps `--refine lingbot` preview at ~29 fps (blocking version: ~0.45 fps) and isolates refiner errors; RANSAC alignment reduced Lotus→Depth Pro 2 median scale-fit error from 7.3% to 5.5% on a real indoor frame; `--lingbot-level` and `--lotus-res` expose speed/quality trade-offs. Details in [docs/ai-depth-models.md](docs/ai-depth-models.md).
+- **Tested** — 147 pytest tests covering calibration, depth accuracy, point clouds, measurement, pipeline, HTTP API, CLI, Astra native depth, the AI model integrations and the bench tooling; GitHub Actions matrix for Python 3.10 / 3.11 / 3.12.
 
 ## Install
 
@@ -163,8 +165,9 @@ pip install --no-deps -e /path/to/2eyes
 | `2eyes run` | OpenCV live window with depth, click-to-measure and recording |
 | `2eyes serve` | Web live preview (`--host`, `--port 8737`, `--record-dir`, `--jpeg-quality`) |
 | `2eyes depth` | Offline image pair → depth PNG + PLY point cloud (`--measure U,V`) |
+| `2eyes bench` | Evaluate AI depth backends: accuracy / coverage / latency on a reference dataset (`--data DIR`, optional `--capture N`) |
 
-Shared options: `--source {camera,demo,astra,mono}`, `--left/--right`, `--calib`, `--width/--height/--fps`, `--fourcc`, `--backend`, `--matcher {sgbm,bm}`, `--num-disparities`, `--block-size`, `--max-depth`, `--min-depth`, `--colormap`, `--wls`, `--no-depth`; Astra-only: `--openni-dist`, `--astra-focal`; AI models: `--mono-model`, `--align-model`, `--lotus-repo`, `--lotus-model`, `--refine {none,lingbot}`, `--lingbot-model`. Run `2eyes <command> --help` for details.
+Shared options: `--source {camera,demo,astra,mono}`, `--left/--right`, `--calib`, `--width/--height/--fps`, `--fourcc`, `--backend`, `--matcher {sgbm,bm}`, `--num-disparities`, `--block-size`, `--max-depth`, `--min-depth`, `--colormap`, `--wls`, `--no-depth`; Astra-only: `--openni-dist`, `--astra-focal`; AI models: `--mono-model`, `--align-model`, `--lotus-repo`, `--lotus-model`, `--refine {none,lingbot}`, `--lingbot-model`, `--lingbot-level`, `--lotus-res`. `bench` options: `--data`, `--capture`, `--models`, `--anchor`, `--max-frames`, `--focal`, `--min-depth`, `--max-depth`, `--json`, `--no-warmup`. Run `2eyes <command> --help` for details.
 
 ## Web API
 
@@ -205,17 +208,17 @@ cloud.write_ply("cloud.ply")
 ## Project layout
 
 ```
-src/twoeyes/   calibration, capture, rectify, depth, cloud, measure, pipeline, viewer, server, demo, astra, foundation, cli
+src/twoeyes/   calibration, capture, rectify, depth, cloud, measure, pipeline, viewer, server, demo, astra, foundation, benchmark, cli
 src/twoeyes/static/  index.html, style.css, app.js
 tests/         pytest suite
 examples/      demo_depth.py, live_dual_camera.py
-docs/          screenshot.png, astra-screenshot.png, mono-screenshot.png
+docs/          screenshot.png, astra-screenshot.png, mono-screenshot.png, ai-depth-models.md
 ```
 
 ## Testing
 
 ```bash
-pytest -q        # 137 tests; synthetic data and fakes, no camera/GPU required (heavy model tests auto-skip)
+pytest -q        # 147 tests; synthetic data and fakes, no camera/GPU required (heavy model tests auto-skip)
 ```
 
 ## Known limitations

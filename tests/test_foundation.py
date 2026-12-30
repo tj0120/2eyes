@@ -88,6 +88,29 @@ def test_align_affine_to_metric_errors():
         align_affine_to_metric(np.ones((10, 10), np.float32), ref, min_samples=10)
 
 
+def test_align_affine_robust_ransac_handles_outliers():
+    h, w = 60, 80
+    z = np.linspace(1.0, 6.0, w, dtype=np.float32)[None, :].repeat(h, axis=0)
+    rel = ((1.0 / z - 0.7) / 3.5).astype(np.float32)
+    rng = np.random.default_rng(1)
+    bad = rng.random((h, w)) < 0.2
+    corrupt = rel.copy()
+    corrupt[bad] += 2.0                       # 20% 高杠杆离群值
+    good = ~bad
+    d_robust, info_r = align_affine_to_metric(corrupt, z, is_disparity=True, robust=True)
+    d_ols, info_o = align_affine_to_metric(corrupt, z, is_disparity=True, robust=False)
+    assert info_r["robust"] is True and info_r["iterations"] > 0
+    assert info_o["robust"] is False and info_o["iterations"] == 0
+    assert info_r["a"] == pytest.approx(3.5, rel=1e-3)
+    assert info_r["b"] == pytest.approx(0.7, abs=1e-3)
+    err_r = np.abs(d_robust[good] - z[good]) / z[good]
+    err_o = np.abs(d_ols[good] - z[good]) / z[good]
+    assert float(np.median(err_r)) < 1e-3
+    assert float(np.median(err_r)) < float(np.median(err_o)) * 0.01
+    assert info_r["inliers"] >= int(good.sum())
+    assert info_r["samples"] == h * w
+
+
 # --------------------------------------------------------------------------- #
 # 工厂与依赖报错
 # --------------------------------------------------------------------------- #
@@ -478,6 +501,84 @@ class DemoSourceForTest:
         return "demo"
 
 
+class SlowRefiner(FakeRefiner):
+    def __init__(self, fill_value: float = 2.5, delay: float = 0.03) -> None:
+        super().__init__(fill_value)
+        self.delay = float(delay)
+
+    def refine(self, color_bgr, depth_m, calibration):
+        time.sleep(self.delay)
+        return super().refine(color_bgr, depth_m, calibration)
+
+
+class FailingRefiner:
+    name = "lingbot"
+    kind = "refine"
+    model_label = "failing"
+
+    def load(self):
+        return self
+
+    def refine(self, color_bgr, depth_m, calibration):
+        raise RuntimeError("refiner boom")
+
+
+def test_async_refinement_keeps_preview_running_then_attaches_result():
+    class HoleEstimator(FakeMetricEstimator):
+        def predict(self, color_bgr, focal_px=None):
+            depth = np.full(color_bgr.shape[:2], 1.5, np.float32)
+            depth[:, :8] = 0.0
+            return FoundationPrediction(depth=depth, focal_px=self.focal)
+
+    refiner = SlowRefiner(fill_value=2.5, delay=0.04)
+    src = MonocularSource(camera=FakeCamera(64, 48, fps=200.0), estimator=HoleEstimator(), max_depth_m=8.0)
+    pipeline = LivePipeline(src, None, DepthConfig(), max_depth_m=5.0, refiner=refiner, refine_async=True)
+    assert pipeline.refine_async is True and pipeline.refined_depth is True
+    try:
+        pipeline.start()
+        assert wait_until(lambda: pipeline.latest() is not None, timeout=3.0)
+        first = pipeline.latest()
+        # 增强尚未完成时，预览已按采集帧率发布原始深度（左侧仍为空洞）
+        assert first.depth is not None and not bool(first.depth.valid[:, :4].any())
+        # 等待后台增强完成并附加到后续帧
+        assert wait_until(lambda: pipeline.status()["refined_frames"] >= 1, timeout=3.0)
+        assert wait_until(
+            lambda: pipeline.latest() is not None and pipeline.latest().depth is not None
+            and bool(pipeline.latest().depth.valid.all()), timeout=3.0,
+        )
+        latest = pipeline.latest()
+        assert latest.index > first.index + 2          # 增强进行期间预览仍在连续发布
+        assert float(np.median(latest.depth.depth[:, :6])) == pytest.approx(2.5, abs=1e-4)
+        st = pipeline.status()
+        assert st["refine_async"] is True and st["refine_error"] is None and st["refiner"] == "lingbot"
+        m = pipeline.measure(3, 24)
+        assert m is not None and m.valid and m.depth_m == pytest.approx(2.5, abs=1e-3)
+    finally:
+        pipeline.close()
+
+
+def test_async_refinement_failure_does_not_stop_preview():
+    class HoleEstimator(FakeMetricEstimator):
+        def predict(self, color_bgr, focal_px=None):
+            depth = np.full(color_bgr.shape[:2], 1.5, np.float32)
+            depth[:, :8] = 0.0
+            return FoundationPrediction(depth=depth, focal_px=self.focal)
+
+    src = MonocularSource(camera=FakeCamera(64, 48, fps=150.0), estimator=HoleEstimator(), max_depth_m=8.0)
+    pipeline = LivePipeline(src, None, DepthConfig(), max_depth_m=5.0, refiner=FailingRefiner(), refine_async=True)
+    try:
+        pipeline.start()
+        assert wait_until(lambda: pipeline.status()["refine_error"] is not None, timeout=3.0)
+        assert "refiner boom" in str(pipeline.status()["refine_error"])
+        assert pipeline.error is None
+        idx = pipeline.latest().index
+        assert wait_until(lambda: pipeline.latest() is not None and pipeline.latest().index > idx + 2, timeout=3.0)
+        assert pipeline.status()["refined_frames"] == 0
+        assert not bool(pipeline.latest().depth.valid[:, :4].any())   # 仍使用原始深度
+    finally:
+        pipeline.close()
+
+
 # --------------------------------------------------------------------------- #
 # CLI 参数
 # --------------------------------------------------------------------------- #
@@ -495,6 +596,14 @@ def test_cli_foundation_options():
     assert args.lotus_repo == "/tmp/Lotus" and args.lotus_model == "jingheya/lotus-depth-d-v1-1"
     args = parser.parse_args(["serve"])
     assert args.refine == "none" and args.mono_model == "depthpro2-s" and args.align_model == "depthpro2-s"
+    assert args.lingbot_level == 9 and args.lotus_res == 0
+    args = parser.parse_args(["serve", "--source", "astra", "--refine", "lingbot", "--lingbot-level", "5"])
+    assert args.lingbot_level == 5 and args.refine == "lingbot"
+    args = parser.parse_args(["serve", "--source", "mono", "--mono-model", "lotus", "--lotus-res", "384"])
+    assert args.lotus_res == 384 and args.mono_model == "lotus"
+    args = parser.parse_args(["bench", "--data", "/tmp/ds", "--models", "raw,lingbot", "--json", "/tmp/r.json"])
+    assert args.command == "bench" and args.models == "raw,lingbot" and args.json_out == "/tmp/r.json"
+    assert args.min_depth == 0.3 and args.max_depth == 8.0 and args.capture == 0
 
 
 # --------------------------------------------------------------------------- #
