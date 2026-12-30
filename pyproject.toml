@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "twoeyes"
-version = "0.2.0"
+version = "0.3.0"
 description = "2eyes — 开源双目摄像头立体视觉工具包：标定、校正、深度估计、点云、测距，带 OpenCV 实时窗口与 Web 预览"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,6 +34,13 @@ dev = ["pytest>=8"]
 wls = ["opencv-contrib-python>=4.8"]
 # Orbbec Astra（初代，OpenNI 协议）原生深度相机支持：还需要 OpenNI2 运行时目录，见 README
 astra = ["openni==2.3.0"]
+# Apple Depth Pro 2 单目度量深度（--source mono --mono-model depthpro2-s/b/l/h）
+# 注意：Depth Pro 2 代码与权重的许可为 Apple ML Research Model License（仅科研/非商业用途）
+depthpro2 = ["depth-pro-2 @ git+https://github.com/apple-aiml-research/ml-depth-pro-2.git"]
+# EnVision-Research Lotus 扩散式单目深度（仿射不变）：还需克隆官方仓库并用 --lotus-repo 指定
+lotus = ["diffusers>=0.28", "transformers", "accelerate", "safetensors"]
+# LingBot-Depth 深度补全/增强：mdm 包需从 GitHub 仓库用 --no-deps 安装（其 xformers 为 CUDA-only），见 README
+lingbot = ["huggingface_hub", "torch>=2.0"]
 
 [project.scripts]
 2eyes = "twoeyes.cli:main"

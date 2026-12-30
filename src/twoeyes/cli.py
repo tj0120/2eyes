@@ -24,6 +24,7 @@ import numpy as np
 
 from . import __version__
 from .astra import DEFAULT_ASTRA_FOCAL_PX, AstraSource
+from .foundation import DEFAULT_ALIGN_MODEL, MonocularSource, create_foundation_model
 from .calibration import (
     Calibration,
     calibrate_from_corners,
@@ -79,6 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
             "               2eyes run --left 0 --right 1 --calib calibration.json\n"
             "               2eyes serve --left 0 --right 1 --calib calibration.json\n"
             "  Astra 原生深度: 2eyes serve --source astra      # Orbbec Astra（OpenNI2，无需棋盘格标定）\n"
+            "  单目 AI 深度:  2eyes serve --source mono --mono-model depthpro2-s   # 任意单摄像头 + Depth Pro 2\n"
+            "  LingBot 增强:  2eyes serve --source astra --refine lingbot          # 深度补全（需 mdm + 权重）\n"
         ),
     )
     parser.add_argument("--version", action="version", version=f"2eyes {__version__}")
@@ -168,8 +171,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _add_source_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("数据源")
-    g.add_argument("--source", choices=["camera", "demo", "astra"], default="camera",
-                   help="输入源：camera 双 USB 摄像头（默认）/ demo 合成演示场景 / astra Orbbec Astra 原生深度（需可选依赖 openni 与 OpenNI2 运行时）")
+    g.add_argument("--source", choices=["camera", "demo", "astra", "mono"], default="camera",
+                   help="输入源：camera 双 USB 摄像头（默认）/ demo 合成演示场景 / astra Orbbec Astra 原生深度（OpenNI2）/ mono 单摄像头 + AI 单目深度模型")
     g.add_argument("--left", type=int, default=0, help="左目摄像头索引（默认 0）")
     g.add_argument("--right", type=int, default=1, help="右目摄像头索引（默认 1）")
     g.add_argument("--calib", default=None,
@@ -186,6 +189,19 @@ def _add_source_args(p: argparse.ArgumentParser) -> None:
                    help="Astra 使用的 OpenNI2 运行时目录（默认读 $ASTRA_OPENNI2_DIST，否则 ~/.local/share/2eyes/astra/openni2）")
     g.add_argument("--astra-focal", type=float, default=DEFAULT_ASTRA_FOCAL_PX,
                    help="Astra 配准后相机的焦距，像素（默认 520；用于点云与斜向距离，需精确可自行覆盖）")
+    # ---- AI 深度模型 ----
+    g.add_argument("--mono-model", default="depthpro2-s",
+                   help="--source mono 使用的单目模型：depthpro2-s/b/l/h（Apple Depth Pro 2）或 lotus（EnVision Lotus，需 --align-model）")
+    g.add_argument("--align-model", default=DEFAULT_ALIGN_MODEL,
+                   help="仿射模型（lotus）的度量锚点模型，默认 depthpro2-s；none 表示禁用（Lotus 将无法给出米制深度）")
+    g.add_argument("--lotus-repo", default=None,
+                   help="EnVision-Research/Lotus 官方仓库目录（git clone 后的路径；也可设环境变量 LOTUS_REPO）")
+    g.add_argument("--lotus-model", default=None,
+                   help="Lotus 权重（HF 仓库 ID 或本地目录），默认 jingheya/lotus-depth-d-v1-0")
+    g.add_argument("--refine", choices=["none", "lingbot"], default="none",
+                   help="深度增强模型：lingbot = LingBot-Depth 深度补全/细化（作用于 Astra / 双摄 / demo / mono 的米制深度）")
+    g.add_argument("--lingbot-model", default=None,
+                   help="LingBot-Depth 权重：HF 仓库 ID、本地 model.pt 或目录；默认 v0.5（2.0 权重公开后可指向其检查点）")
 
 
 def _add_depth_args(p: argparse.ArgumentParser) -> None:
@@ -219,6 +235,22 @@ def _depth_config_from_args(args: argparse.Namespace) -> DepthConfig:
 def _build_source_and_calibration(args: argparse.Namespace) -> tuple[Any, Calibration | None]:
     if args.width <= 0 or args.height <= 0:
         raise TwoEyesError("width / height 必须为正数")
+    if args.source == "mono":
+        camera_cfg = CameraConfig(
+            width=int(args.width), height=int(args.height), fps=float(args.fps),
+            fourcc=args.fourcc, backend=args.backend,
+        )
+        model_name = str(args.mono_model).strip().lower()
+        model_kwargs: dict[str, Any] = {}
+        if model_name in ("lotus", "lotus-depth"):
+            model_kwargs = {"lotus_repo": getattr(args, "lotus_repo", None), "model_id": getattr(args, "lotus_model", None)}
+        source = MonocularSource(
+            camera_index=int(args.left), camera_config=camera_cfg,
+            model=model_name, model_kwargs=model_kwargs,
+            align_model=getattr(args, "align_model", DEFAULT_ALIGN_MODEL),
+            max_depth_m=float(args.max_depth),
+        )
+        return source, source.calibration
     if args.source == "astra":
         source = AstraSource(
             width=int(args.width), height=int(args.height), fps=float(args.fps),
@@ -418,11 +450,19 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
 def _build_pipeline(args: argparse.Namespace) -> LivePipeline:
     source, calib = _build_source_and_calibration(args)
     depth_cfg = _depth_config_from_args(args)
+    refiner = None
+    if getattr(args, "refine", "none") == "lingbot":
+        refiner = create_foundation_model(
+            "lingbot",
+            model_id=getattr(args, "lingbot_model", None),
+            max_depth_m=float(args.max_depth),
+        )
     return LivePipeline(
         source, calib, depth_cfg,
         depth_enabled=not bool(args.no_depth),
         colormap=str(args.colormap),
         max_depth_m=float(args.max_depth),
+        refiner=refiner,
     )
 
 
@@ -459,8 +499,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         print(f"2eyes Web 预览已启动：http://{host}:{port}/")
         print(f"  输入源：{getattr(pipeline.source, 'describe', lambda: pipeline.source_kind)()}")
         if pipeline.native_depth:
-            state = "已启用（Astra 原生深度 · OpenNI2）" if pipeline.depth_enabled else "未启用（--no-depth）"
+            label = "Astra 原生深度 · OpenNI2" if pipeline.source_kind == "astra" else f"单目 AI 深度 · {getattr(pipeline.source, 'model_label', 'model')}"
+            state = f"已启用（{label}）" if pipeline.depth_enabled else "未启用（--no-depth）"
             print(f"  深度：{state}  内参焦距 {pipeline.calibration.focal_px:.1f} px")
+            if pipeline.refiner is not None:
+                print(f"  增强：LingBot-Depth（{getattr(pipeline.refiner, 'model_label', '')}）")
         elif pipeline.depth_engine is not None:
             print(f"  深度：已启用（{pipeline.depth_config.mode.upper()}，最大 {pipeline.max_depth_m:g} m）  基线 {pipeline.calibration.baseline_m * 1000:.1f} mm")
         else:

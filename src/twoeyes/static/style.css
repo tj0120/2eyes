@@ -337,14 +337,24 @@ button, input, select { font: inherit; color: inherit; }
   background: #7ac7ff;
   box-shadow: 0 0 0 3px rgba(122, 199, 255, .14), 0 0 12px rgba(122, 199, 255, .6);
 }
-body.mode-astra .panel--right { display: none; }
+/* 单目 AI 深度（Depth Pro 2 / Lotus）：与 Astra 相同的双面板布局 */
+.mode-pill[data-mode="mono"] {
+  color: #d8c8ff;
+  border-color: rgba(176, 146, 255, .42);
+  background: rgba(176, 146, 255, .08);
+}
+.mode-pill[data-mode="mono"] .mode-led {
+  background: #b092ff;
+  box-shadow: 0 0 0 3px rgba(176, 146, 255, .15), 0 0 12px rgba(176, 146, 255, .6);
+}
+body.mode-native .panel--right { display: none; }
 /* 深度面板对齐到上方左侧测距视图的宽度，右侧留白（第二大列空置） */
-body.mode-astra .bottom-row { grid-template-columns: minmax(0, 1.95fr) minmax(320px, 1fr); }
+body.mode-native .bottom-row { grid-template-columns: minmax(0, 1.95fr) minmax(320px, 1fr); }
 @media (max-width: 1099px) {
-  body.mode-astra .bottom-row { grid-template-columns: minmax(0, 1.75fr) minmax(310px, 1fr); }
+  body.mode-native .bottom-row { grid-template-columns: minmax(0, 1.75fr) minmax(310px, 1fr); }
 }
 @media (max-width: 999px) {
-  body.mode-astra .bottom-row { grid-template-columns: minmax(0, 1fr); }
+  body.mode-native .bottom-row { grid-template-columns: minmax(0, 1fr); }
 }
 
 .telemetry {

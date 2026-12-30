@@ -8,6 +8,7 @@
 > **checkerboard calibration → rectification → SGBM depth → point cloud → click-to-measure → OpenCV window / live Web UI**.
 > Pure Python + OpenCV, with a standard-library web server and a built-in synthetic demo scene that needs no hardware.
 > v0.2 also supports the original **Orbbec Astra** structured-light camera as a native depth source via OpenNI2 (optional).
+> v0.3 adds optional **AI depth models**: Apple **Depth Pro 2** (monocular metric depth), **LingBot-Depth** (depth completion / refinement) and **Lotus** (diffusion-based affine depth, automatically aligned to Depth Pro 2's metric scale).
 
 ![2eyes web UI](docs/screenshot.png)
 
@@ -25,7 +26,8 @@
 - **Web live preview** — MJPEG streams + JSON API, click on the left view to measure, change colormap / max depth, start/stop MP4 recording, download snapshots. Front-end has zero external dependencies.
 - **Demo source** — synthetic 640×480 stereo scene (textured wall at 1.6 m, moving ball at 0.6 m) with matching built-in calibration.
 - **Orbbec Astra native depth (optional)** — reads the 640×480@30fps depth stream and registered color stream of the original Astra over OpenNI2; **no checkerboard calibration and no stereo matching**. `--source astra` plugs straight into the live window, Web UI, click-to-measure, point clouds and recording; the UI switches to a two-panel color + depth layout. See [Orbbec Astra (optional)](#orbbec-astra-native-depth-optional).
-- **Tested** — 118 pytest tests covering calibration, depth accuracy, point clouds, measurement, pipeline, HTTP API, CLI and the Astra native-depth mode; GitHub Actions matrix for Python 3.10 / 3.11 / 3.12.
+- **AI depth models (optional)** — **Apple Depth Pro 2** (`--source mono --mono-model depthpro2-s/b/l/h`): a single RGB camera gives metric depth, focal length is estimated automatically, works on Apple Silicon MPS (~0.07–0.10 s/frame for S on an M4 Pro); weights are under Apple's research-only AMLR licence. **LingBot-Depth** (`--refine lingbot`): completes and refines metric depth from RGB + raw depth (Astra, stereo, demo or mono), default public checkpoint v0.5 (Apache-2.0). **Lotus** (`--source mono --mono-model lotus --align-model depthpro2-s`): diffusion-based affine-invariant depth (a separate project, not Apple's), aligned per frame to Depth Pro 2 as a metric anchor.
+- **Tested** — 137 pytest tests covering calibration, depth accuracy, point clouds, measurement, pipeline, HTTP API, CLI, Astra native depth and the AI model integrations; GitHub Actions matrix for Python 3.10 / 3.11 / 3.12.
 
 ## Install
 
@@ -38,6 +40,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"        # runtime only: pip install -e .
 # optional WLS filter (needs contrib): pip install -e ".[wls]"
 # optional Orbbec Astra native depth (needs OpenNI2 runtime, see below): pip install -e ".[astra]"
+# optional AI depth models: pip install -e ".[depthpro2]" / ".[lotus]" / ".[lingbot]"  (see AI depth models below)
 ```
 
 ## Quick start without hardware
@@ -94,6 +97,63 @@ pip install -e ".[astra]"     # openni==2.3.0 binding
 - `2eyes devices` still lists only UVC cameras; the Astra does not appear as an AVFoundation/UVC device.
 - The IR stream cannot be enabled together with depth on the tested firmware, so no auxiliary "right view" is shown.
 
+## AI depth models (optional)
+
+| Model | Source | Type | CLI | Weights | Licence |
+| --- | --- | --- | --- | --- | --- |
+| **Apple Depth Pro 2** | [apple-aiml-research/ml-depth-pro-2](https://github.com/apple-aiml-research/ml-depth-pro-2) | Monocular **metric** depth (RGB → metres + focal estimate) | `--source mono --mono-model depthpro2-s\|b\|l\|h` | S 97 MB + focal estimator 94 MB; H+ 3.5 GB | Apple ML Research Model Licence (**research / non-commercial only**) |
+| **LingBot-Depth** | [Robbyant/lingbot-depth](https://github.com/Robbyant/lingbot-depth) | **Depth completion / refinement** (RGB + raw depth → metric depth) | `--refine lingbot` (combine with astra / camera / demo / mono) | public v0.5: 1.28 GB (Apache-2.0) | Apache-2.0 |
+| **Lotus** | [EnVision-Research/Lotus](https://github.com/EnVision-Research/Lotus) | Diffusion-based monocular depth (**affine-invariant**, not metric) | `--source mono --mono-model lotus --align-model depthpro2-s` | ~5.2 GB (SD2 components) | Apache-2.0 (**not an Apple project**) |
+
+> **LingBot-Depth 2.0**: announced July 2026 with a new LingBot-Vision backbone and 150M RGB-D samples; only the technical report and the LingBot-Vision backbones have been open-sourced, the 2.0 depth checkpoints are **not public yet**. The newest public depth weights are `robbyant/lingbot-depth-pretrain-vitl-14-v0.5` (Feb 2026). 2eyes uses the same `mdm` v2 inference interface; when 2.0 weights appear, point `--lingbot-model` at the HF repo id or a local `model.pt` — no code change needed.
+> **Lotus** comes from HKUST(GZ) and collaborators, not Apple; Apple's open models are Depth Pro / Depth Pro 2. 2eyes integrates both: Depth Pro 2 supplies metric depth, Lotus is aligned by least squares (`1/Z ≈ a·pred + b`, `a` may be negative) to the anchor model.
+
+### Depth Pro 2 — monocular metric depth from one camera (no calibration)
+
+```bash
+pip install -e ".[depthpro2]"
+2eyes serve --source mono --mono-model depthpro2-s     # Web UI http://127.0.0.1:8737/ ("单目深度 AI")
+2eyes run   --source mono --mono-model depthpro2-s     # OpenCV window
+```
+
+- No checkerboard calibration: the focal length is estimated by the model (`focal_px` in `/api/status`, shown as 焦距 in the UI) and used for point clouds / off-axis distance.
+- Weights download on first use (S: 97 MB model + 94 MB focal estimator). Presets: `depthpro2-s/b/l/h` (24M / 97M / 334M / 872M parameters). Device priority CUDA > MPS > CPU. Measured on an M4 Pro (MPS): S ≈ 0.07–0.10 s/frame.
+- The UI switches to a two-panel "RGB + depth" layout and hides the second camera / disparity row. The licence of the code and weights is the Apple AMLR licence: research use only; this project does not redistribute the weights.
+
+### LingBot-Depth — completion / refinement
+
+```bash
+git clone https://github.com/Robbyant/lingbot-depth.git
+pip install --no-deps -e ./lingbot-depth     # its pyproject pins torch==2.6 + CUDA-only xformers
+
+2eyes serve --source astra --refine lingbot                     # Astra raw depth + LingBot
+2eyes serve --left 0 --right 1 --calib calibration.json --refine lingbot
+2eyes serve --source mono --mono-model depthpro2-s --refine lingbot
+```
+
+- Input: RGB + current depth (metres, 0 = hole) + normalised intrinsics; output: completed, cleaned metric depth (default max 8 m, adjustable with `--max-depth`). No recalibration needed.
+- Default checkpoint `robbyant/lingbot-depth-pretrain-vitl-14-v0.5` (1.28 GB) is downloaded automatically; `--lingbot-model` accepts an HF repo id or a local `model.pt` / directory (e.g. the sparse-depth `lingbot-depth-postrain-dc-vitl14`, or future 2.0 weights).
+- The official code needs xFormers for its nested-tensor attention path (CUDA only). 2eyes automatically calls the equivalent `enable_depth_mask=False` path, which runs on MPS and CPU.
+- Measured on an M4 Pro with real Astra frames (640×480): raw depth 47.8% valid → 100% after LingBot-Depth v0.5, with continuous surfaces on glass / dark regions. It is heavy on MPS (~0.4 fps, 2–5 s per frame, depending on `resolution_level`); an NVIDIA GPU is recommended for live use.
+- If `HF_HUB_OFFLINE=1` or an unreachable `HF_ENDPOINT` blocks the download, `unset HF_HUB_OFFLINE` (or set `HF_ENDPOINT=https://hf-mirror.com`) and retry, or pass a local file via `--lingbot-model`.
+
+### Lotus — affine monocular depth + metric anchor
+
+```bash
+git clone https://github.com/EnVision-Research/Lotus.git
+pip install torch torchvision diffusers transformers accelerate safetensors
+pip install --no-deps -e /path/to/2eyes
+
+2eyes serve --source mono --mono-model lotus --lotus-repo /path/to/Lotus --align-model depthpro2-s
+```
+
+- Verified dependency combination: torch 2.5.1 + torchvision 0.20.1 + diffusers 0.35.2 + transformers 4.57.3 + accelerate 1.10.1. This conflicts with Depth Pro 2's `torch>=2.7`, so use a dedicated environment for Lotus (the anchor model must be importable in the same process).
+- MPS: `twoeyes.foundation` sets `PYTORCH_ENABLE_MPS_FALLBACK=1` (some upsample ops are missing on MPS) and retries on CPU on failure.
+- Measured on an M4 Pro (MPS, torch 2.5.1): ~13 s first call, then ~4 s/frame; median relative error vs the Depth Pro 2 anchor on an indoor scene ≈ 7% (far glass underestimated more) — usable as a structural/secondary backend, accuracy is scene dependent.
+- Lotus cannot give metric distances without an anchor; `--align-model none` produces a clear error.
+
+`/api/status` adds `model`, `refiner` and `refiner_model`. For `--source mono`: `source`/`mode` are `"mono"`, `native_depth: true`, `baseline_m: null`, `calibrated: true` (focal length updated from the model). With `--refine lingbot`, refined depth is metric for measurement/point clouds on all sources.
+
 ## CLI overview
 
 | Command | Purpose |
@@ -104,7 +164,7 @@ pip install -e ".[astra]"     # openni==2.3.0 binding
 | `2eyes serve` | Web live preview (`--host`, `--port 8737`, `--record-dir`, `--jpeg-quality`) |
 | `2eyes depth` | Offline image pair → depth PNG + PLY point cloud (`--measure U,V`) |
 
-Shared options: `--source {camera,demo,astra}`, `--left/--right`, `--calib`, `--width/--height/--fps`, `--fourcc`, `--backend`, `--matcher {sgbm,bm}`, `--num-disparities`, `--block-size`, `--max-depth`, `--min-depth`, `--colormap`, `--wls`, `--no-depth`; Astra-only: `--openni-dist`, `--astra-focal`. Run `2eyes <command> --help` for details.
+Shared options: `--source {camera,demo,astra,mono}`, `--left/--right`, `--calib`, `--width/--height/--fps`, `--fourcc`, `--backend`, `--matcher {sgbm,bm}`, `--num-disparities`, `--block-size`, `--max-depth`, `--min-depth`, `--colormap`, `--wls`, `--no-depth`; Astra-only: `--openni-dist`, `--astra-focal`; AI models: `--mono-model`, `--align-model`, `--lotus-repo`, `--lotus-model`, `--refine {none,lingbot}`, `--lingbot-model`. Run `2eyes <command> --help` for details.
 
 ## Web API
 
@@ -145,17 +205,17 @@ cloud.write_ply("cloud.ply")
 ## Project layout
 
 ```
-src/twoeyes/   calibration, capture, rectify, depth, cloud, measure, pipeline, viewer, server, demo, cli
+src/twoeyes/   calibration, capture, rectify, depth, cloud, measure, pipeline, viewer, server, demo, astra, foundation, cli
 src/twoeyes/static/  index.html, style.css, app.js
 tests/         pytest suite
 examples/      demo_depth.py, live_dual_camera.py
-docs/          screenshot.png
+docs/          screenshot.png, astra-screenshot.png, mono-screenshot.png
 ```
 
 ## Testing
 
 ```bash
-pytest -q        # 118 tests; synthetic data, no camera required (real-Astra smoke test auto-skips)
+pytest -q        # 137 tests; synthetic data and fakes, no camera/GPU required (heavy model tests auto-skip)
 ```
 
 ## Known limitations
@@ -165,6 +225,7 @@ pytest -q        # 118 tests; synthetic data, no camera required (real-Astra smo
 - Uncalibrated cameras show video only (no depth/measurement); the demo source uses synthetic calibration.
 - WLS filtering requires `opencv-contrib-python`.
 - The Astra native-depth mode was verified only on the original Astra (`2bc5:0401`); it needs the optional `openni` binding plus an OpenNI2 runtime (community arm64 build on Apple Silicon macOS), uses approximate default intrinsics (`fx=520 px`) and cannot run its IR stream alongside depth.
+- AI depth models: weights and heavy dependencies are not bundled and download on first use; **Depth Pro 2 code and weights are under Apple's research-only licence (non-commercial)**; LingBot-Depth is heavy on MPS (~0.4 fps; CUDA recommended) and its **2.0 depth weights are not public yet** (v0.5 is integrated through the same interface); Lotus is not Apple's model, depends on specific diffusers/transformers versions and needs a metric anchor; monocular depth is an estimate and less accurate than calibrated stereo geometry.
 - Alpha stage: no multi-camera arrays, SLAM or object detection yet.
 
 ## License

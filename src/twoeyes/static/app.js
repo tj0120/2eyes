@@ -37,6 +37,7 @@
 
   const MODE_TEXT = {
     astra: 'Astra 原生深度',
+    mono: '单目深度 AI',
     demo: '演示模式',
     calibrated: '已标定',
     uncalibrated: '未标定',
@@ -135,6 +136,8 @@
     version: null,
     source: null,
     mode: null,
+    model: null,
+    refiner: null,
     calibrated: false,
     depth_enabled: false,
     width: 0,
@@ -266,25 +269,37 @@
     return !!state.calibrated && state.mode !== 'uncalibrated';
   }
 
-  /** Orbbec Astra 等原生深度相机：深度由相机内部计算，界面只展示彩色 + 深度两路画面。 */
+  /** Orbbec Astra 原生深度 / 单目 AI 深度：只有一路彩色画面 + 深度，界面隐藏右目面板。 */
   function isNativeAstra() {
     return state.source === 'astra' || state.mode === 'astra';
   }
 
+  function isNativeMono() {
+    return state.source === 'mono' || state.mode === 'mono';
+  }
+
+  function isNativeDepthMode() {
+    return isNativeAstra() || isNativeMono();
+  }
+
   function applySourceLayout() {
+    const native = isNativeDepthMode();
     const astra = isNativeAstra();
+    const mono = isNativeMono();
+    document.body.classList.toggle('mode-native', native);
     document.body.classList.toggle('mode-astra', astra);
+    document.body.classList.toggle('mode-mono', mono);
     if (el.leftTitle) {
-      el.leftTitle.innerHTML = astra
-        ? '彩色画面 <span class="title-dot">·</span> 测距视图'
-        : '左目 <span class="title-dot">·</span> 测距视图';
+      if (mono) el.leftTitle.innerHTML = '单目深度 <span class="title-dot">·</span> 测距视图';
+      else if (astra) el.leftTitle.innerHTML = '彩色画面 <span class="title-dot">·</span> 测距视图';
+      else el.leftTitle.innerHTML = '左目 <span class="title-dot">·</span> 测距视图';
       const heading = el.leftTitle.parentElement;
       const micro = heading ? heading.querySelector('.panel-micro') : null;
-      if (micro) micro.textContent = astra ? 'COLOR / REGISTERED' : 'LEFT / RECTIFIED';
+      if (micro) micro.textContent = mono ? 'RGB / AI MONO DEPTH' : astra ? 'COLOR / REGISTERED' : 'LEFT / RECTIFIED';
     }
     const disparityRow = el.mDisparity ? el.mDisparity.closest('.metric') : null;
-    if (disparityRow) disparityRow.hidden = astra;
-    if (astra) {
+    if (disparityRow) disparityRow.hidden = native;
+    if (native) {
       if (el.rightImg && el.rightImg.getAttribute('src')) el.rightImg.removeAttribute('src');
       if (el.resultStateText && typeof el.resultStateText.textContent === 'string'
           && el.resultStateText.textContent.indexOf('等待测量') === 0) {
@@ -303,6 +318,7 @@
     if (state.offline) return 'offline';
     if (!state.hasStatus) return 'loading';
     if (state.source === 'astra' || state.mode === 'astra') return 'astra';
+    if (state.source === 'mono' || state.mode === 'mono') return 'mono';
     if (state.source === 'demo' || state.mode === 'demo') return 'demo';
     if (effectiveCalibrated()) return 'calibrated';
     return 'uncalibrated';
@@ -316,11 +332,17 @@
     const live = state.hasStatus && !state.offline;
     el.fpsText.textContent = live && isNum(state.fps) ? `${state.fps.toFixed(1)} FPS` : '— FPS';
     el.resText.textContent = state.hasStatus && state.width > 0 ? `${state.width} × ${state.height}` : '— × —';
-    el.baselineText.textContent = isNativeAstra()
-      ? '原生深度 · OpenNI2'
-      : state.hasStatus && isNum(state.baseline_m)
+    let baselineLabel;
+    if (isNativeMono()) {
+      baselineLabel = `AI 单目深度 · ${state.model || 'depthpro2'}${state.refiner ? ` + ${state.refiner}` : ''}`;
+    } else if (isNativeAstra()) {
+      baselineLabel = state.refiner ? `原生深度 · OpenNI2 + ${state.refiner}` : '原生深度 · OpenNI2';
+    } else {
+      baselineLabel = state.hasStatus && isNum(state.baseline_m)
         ? `基线 ${(state.baseline_m * 1000).toFixed(1)} mm`
         : '基线 —';
+    }
+    el.baselineText.textContent = baselineLabel;
     applySourceLayout();
   }
 
@@ -383,7 +405,7 @@
     setLockChip('loading', 'CALC');
     setBigReadout('···', false, 'loading');
     setMetrics({ mDisparity: '…', mDepth: '…', mPoint: '—', mSamples: '…', mPixel: '—' });
-    setResultLine('loading', isNativeAstra() ? '正在读取深度…' : '正在计算视差…');
+    setResultLine('loading', isNativeDepthMode() ? '正在读取深度…' : '正在计算视差…');
   }
 
   function showValidResult(r) {
@@ -583,8 +605,10 @@
     const prev = { ...state };
 
     if (typeof raw.version === 'string') state.version = raw.version;
-    if (raw.source === 'demo' || raw.source === 'camera' || raw.source === 'astra') state.source = raw.source;
-    if (raw.mode === 'demo' || raw.mode === 'calibrated' || raw.mode === 'uncalibrated' || raw.mode === 'astra') state.mode = raw.mode;
+    if (raw.source === 'demo' || raw.source === 'camera' || raw.source === 'astra' || raw.source === 'mono') state.source = raw.source;
+    if (raw.mode === 'demo' || raw.mode === 'calibrated' || raw.mode === 'uncalibrated' || raw.mode === 'astra' || raw.mode === 'mono') state.mode = raw.mode;
+    state.model = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : null;
+    state.refiner = typeof raw.refiner === 'string' && raw.refiner.trim() ? raw.refiner.trim() : null;
     if (typeof raw.calibrated === 'boolean') state.calibrated = raw.calibrated;
     if (typeof raw.depth_enabled === 'boolean') state.depth_enabled = raw.depth_enabled;
 
@@ -797,7 +821,7 @@
         const message = (typeof data.error === 'string' && data.error.trim())
           || REASON_TEXT[data.reason]
           || '该位置没有有效视差，请换一个纹理丰富的位置';
-        const invalidLabel = isNativeAstra() ? '无有效深度' : '无有效视差';
+        const invalidLabel = isNativeDepthMode() ? '无有效深度' : '无有效视差';
         placeMarker(uu, vv, 'invalid', invalidLabel);
         showInvalid(invalidLabel, message, 'warn');
       }
@@ -970,7 +994,7 @@
     };
 
     const scheduleRetry = () => {
-      if (img === el.rightImg && isNativeAstra()) {
+      if (img === el.rightImg && isNativeDepthMode()) {
         setStalled(false);
         return;
       }

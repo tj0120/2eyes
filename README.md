@@ -8,6 +8,7 @@
 > 两个普通 USB 摄像头，一套完整闭环：**棋盘格标定 → 立体校正 → SGBM 深度 → 点云 → 点击测距 → OpenCV 窗口 / Web 实时预览**。
 > 纯 Python + OpenCV，标准库实现的 Web 服务，无硬件也能用内置合成场景一键体验。
 > v0.2 起还支持 **Orbbec Astra（初代）结构光深度相机** 作为原生深度源（OpenNI2，可选）。
+> v0.3 起集成 **AI 深度模型**：Apple **Depth Pro 2**（单目度量深度）、**LingBot-Depth**（深度补全/增强）与 **Lotus**（扩散式仿射深度，可自动对齐到 Depth Pro 2 的度量尺度）。
 
 ![2eyes Web 实时预览界面](docs/screenshot.png)
 
@@ -41,7 +42,11 @@
 - **Web 实时预览界面**：`MJPEG` 三路视频流 + JSON API，浏览器中点击画面测距、切换配色与最大深度、录制 MP4、下载快照；前端零外部依赖，可离线使用。
 - **合成演示源**：内置 640×480 合成双目场景（1.6 m 纹理墙 + 0.6 m 摆动的彩色球），自带匹配的标定参数，没有相机也能完整跑通深度、测距、点云与 Web 预览。
 - **Orbbec Astra 原生深度（可选）**：通过 OpenNI2 读取初代 Astra 的 640×480@30fps 深度流与已配准彩色流，**无需棋盘格标定、不做立体匹配**；`--source astra` 直接接入实时窗口、Web 预览、点击测距、点云与录像，界面自动切换为「彩色画面 + 深度图」两路视图。详见 [Astra 原生深度相机](#astra-原生深度相机可选)。
-- **可测试**：118 项 pytest 测试，覆盖标定求解、深度精度、点云、测距、管线、HTTP API、CLI 与 Astra 原生深度模式；GitHub Actions 在 Python 3.10 / 3.11 / 3.12 上运行。
+- **AI 深度模型（可选）**：
+  - **Apple Depth Pro 2**（`--source mono --mono-model depthpro2-s/b/l/h`）：任意**单个** RGB 摄像头即可输出米制深度，自动估计焦距，Apple Silicon MPS 可用（M4 Pro 上 S 模型约 0.07–0.10 s/帧）；权重许可为 Apple AMLR（仅科研/非商业）。
+  - **LingBot-Depth**（`--refine lingbot`）：对 Astra / 双摄 / demo / 单目 AI 的米制深度做补全与边缘增强（RGB + 原始深度 → 完整深度），面向玻璃、镜面、大面积空洞场景；默认使用当前公开的最新权重 v0.5（Apache-2.0）。
+  - **Lotus**（`--source mono --mono-model lotus --align-model depthpro2-s`）：扩散式单目深度（**非 Apple 项目**），输出仿射不变深度，每帧用 Depth Pro 2 作度量锚点做最小二乘尺度对齐后得到米制深度。
+- **可测试**：137 项 pytest 测试，覆盖标定求解、深度精度、点云、测距、管线、HTTP API、CLI、Astra 原生深度与 AI 深度模型集成；GitHub Actions 在 Python 3.10 / 3.11 / 3.12 上运行。
 
 ## 系统架构
 
@@ -78,6 +83,7 @@ flowchart LR
 | `twoeyes.server` | `WebApp`、`TwoEyesHTTPServer`、`attach_pipeline_server`、`static/` 前端 |
 | `twoeyes.demo` | `DemoScene`：合成双目场景 |
 | `twoeyes.astra` | `AstraSource`：Orbbec Astra 原生深度源（OpenNI2，可选依赖 `openni`） |
+| `twoeyes.foundation` | AI 深度模型：`DepthPro2Estimator`（Apple）、`LingBotRefiner`（Robbyant）、`LotusEstimator`（EnVision）、`MonocularSource`、`align_affine_to_metric` |
 | `twoeyes.cli` | `2eyes` 命令行入口 |
 
 ## 安装
@@ -104,6 +110,11 @@ pip install -e ".[wls]"            # 即 opencv-contrib-python
 
 # Orbbec Astra 初代原生深度相机（--source astra）需要 OpenNI 绑定；另需 OpenNI2 运行时，见下文
 pip install -e ".[astra]"          # 即 openni==2.3.0
+
+# AI 深度模型（均可选；LingBot 的 mdm 包需另行从 GitHub 安装，见下文「AI 深度模型」）
+pip install -e ".[depthpro2]"      # Apple Depth Pro 2 代码（首次运行再下载权重 S≈190MB）
+pip install -e ".[lotus]"          # Lotus 所需 diffusers / transformers / accelerate（另需克隆官方仓库）
+pip install -e ".[lingbot]"        # LingBot-Depth 基础依赖（torch、huggingface_hub）
 ```
 
 > 说明：`opencv-python` 自带 GUI，可弹出实时窗口；服务器环境只需 `pip install opencv-python-headless` 并可用 `2eyes serve`、`2eyes depth` 与全部库功能（实时窗口不可用，请用 Web 预览）。
@@ -279,6 +290,76 @@ OpenNI2 不暴露该相机的出厂内参。2eyes 使用 `fx = fy = 520 px`、�
 
 **限制**：只验证了初代 Astra（`2bc5:0401`）；Astra Pro / Mini 等其他 OpenNI 设备可能可用但未测试。不支持同时开启 IR 辅助流（原厂固件与深度流互斥），因此界面不显示「右目」。macOS 上依赖社区 OpenNI2 补丁；官方 SDK 仅提供 Windows / Linux / Android 旧版支持。
 
+## AI 深度模型（Depth Pro 2 / LingBot-Depth / Lotus）
+
+> 三者都是**可选**功能：没有安装对应依赖或权重时，2eyes 其它模式不受影响；模型权重不随本仓库分发，首次使用时自动下载。
+
+| 模型 | 来源 | 类型 | 命令行 | 权重大小 | 许可 |
+| --- | --- | --- | --- | --- | --- |
+| **Apple Depth Pro 2** | [apple-aiml-research/ml-depth-pro-2](https://github.com/apple-aiml-research/ml-depth-pro-2) | 单目**度量**深度（RGB → 米 + 焦距估计） | `--source mono --mono-model depthpro2-s\|b\|l\|h` | S 97 MB + 焦距估计器 94 MB；H+ 3.5 GB | 代码/权重：Apple ML Research Model License（**仅科研/非商业**） |
+| **LingBot-Depth** | [Robbyant/lingbot-depth](https://github.com/Robbyant/lingbot-depth) | **深度补全/增强**（RGB + 原始深度 → 米制深度） | `--refine lingbot`（可与 astra / camera / demo / mono 叠加） | v0.5：1.28 GB（公开的最新通用权重，Apache-2.0） | Apache-2.0 |
+| **Lotus** | [EnVision-Research/Lotus](https://github.com/EnVision-Research/Lotus) | 扩散式单目深度（**仿射不变**，非度量） | `--source mono --mono-model lotus --align-model depthpro2-s` | 约 5.2 GB（SD2 结构） | Apache-2.0（**不是 Apple 的项目**） |
+
+> 关于 **LingBot-Depth 2.0**：2026-07 发布的 LingBot-Depth 2.0（LingBot-Vision 编码器 + 1.5 亿 RGB-D 样本）目前只开源了技术报告与 LingBot-Vision 基座权重，**2.0 的深度检查点尚未公开发布**；HuggingFace 上公开可用的最新权重是 `lingbot-depth-pretrain-vitl-14-v0.5`（2026-02 修复版）。2eyes 使用与 2.0 相同的 `mdm` v2 推理接口，等 2.0 权重发布后可用 `--lingbot-model <HF仓库ID或本地 model.pt>` 直接切换，无需改代码。
+> 关于 **LOTUS**：它是 HKUST(GZ) 等机构的扩散式深度模型，并非苹果开源项目；苹果开源的是 Depth Pro / Depth Pro 2。2eyes 将两者都接入：Depth Pro 2 提供米制深度，Lotus 输出经最小二乘 `1/Z ≈ a·pred + b`（a 可为负）对齐到锚点模型后才用于测距。
+
+### 1. Apple Depth Pro 2：单摄像头 → 米制深度（无需标定）
+
+```bash
+pip install -e ".[depthpro2]"      # 等价于 pip install "git+https://github.com/apple-aiml-research/ml-depth-pro-2"
+
+# 任意一个 RGB 摄像头（索引 0，可用 --left 指定），不需要棋盘格标定
+2eyes serve --source mono --mono-model depthpro2-s          # 浏览器 http://127.0.0.1:8737/
+2eyes run   --source mono --mono-model depthpro2-s          # OpenCV 窗口
+```
+
+- 模型自动估计焦距（`/api/status` 的 `focal_px`，Web 界面「焦距」），用于点云与斜向距离；**无需标定**。
+- 权重自动下载：S 模型 `model.safetensors` 97 MB + 焦距估计器 94 MB（来自 HuggingFace / Apple CDN）。可用 `--left` 选择摄像头索引，`--width/--height/--fps` 等设置只影响采集。
+- 设备优先级 CUDA > MPS > CPU（`--mono-model` 的预设 `depthpro2-s/b/l/h` 对应 24M / 97M / 334M / 872M 参数）；M4 Pro MPS 实测 S 模型约 **0.07–0.10 s/帧**。
+- `--source mono` 在 Web/OpenCV 中显示为「单目深度 AI」：仅「单目深度（RGB）+ 深度图」两面板，隐藏右目与视差行；点击彩色画面即可测距。
+- ⚠️ **许可证**：Depth Pro 2 的代码与权重适用 Apple Machine Learning Research Model License（**仅限非商业科研/学术用途**）；本项目仅以可选依赖方式调用，不分发权重。若需商用请改用其它后端或联系 Apple。
+
+### 2. LingBot-Depth：深度补全 / 增强（Astra 最佳搭档）
+
+```bash
+# 1) 安装官方仓库（其 pyproject 固定 torch==2.6 与 CUDA-only 的 xformers，因此 --no-deps 安装）
+git clone https://github.com/Robbyant/lingbot-depth.git
+pip install --no-deps -e ./lingbot-depth          # 需要已安装 torch、huggingface_hub
+
+# 2) 对已有米制深度做增强：Astra / 双摄 / demo / 单目 AI 均可
+2eyes serve --source astra --refine lingbot                     # Astra 原生深度 + LingBot 补全
+2eyes serve --left 0 --right 1 --calib calibration.json --refine lingbot
+2eyes serve --source mono --mono-model depthpro2-s --refine lingbot
+2eyes run   --source astra --refine lingbot
+```
+
+- 输入：RGB 彩色图 + 当前深度（米，0=空洞）+ 归一化相机内参；输出：补全、去噪、边缘更干净的米制深度（默认最大 8 m，`--max-depth` 可调）。**无需重新标定**；对 Astra 只需 OpenNI2 原始深度，对双摄先用 SGBM 得到原始深度再增强。
+- 权重自动下载（默认 `robbyant/lingbot-depth-pretrain-vitl-14-v0.5`，1.28 GB）；`--lingbot-model` 可指定 HuggingFace 仓库 ID、本地 `model.pt` 或目录（例如未来 LingBot-Depth 2.0 权重、或稀疏深度特化的 `lingbot-depth-postrain-dc-vitl14`）。
+- **MPS/CPU 兼容**：官方代码在“嵌套张量”注意力路径依赖 xFormers（仅 CUDA）。2eyes 自动以等价的 `enable_depth_mask=False` 路径调用，MPS 与 CPU 均可运行，无需安装 xFormers。
+- 实测（M4 Pro，Astra 640×480）：原始深度有效 47.8%（玻璃窗、暗部等大片空洞）→ LingBot-Depth v0.5 补全后 **100% 有效**，表面连续；但 ViT-L 在 MPS 上较慢（约 **0.4 fps / 2–5 s 每帧**，受 `resolution_level` 与硬件影响，M4 Pro 上 level 3–9 约 2.7–5.6 s/帧）。需要实时帧率请使用 NVIDIA GPU，或仅对关键帧/离线数据运行增强。
+- 若环境设置了 `HF_HUB_OFFLINE=1` 或不可达的 `HF_ENDPOINT` 导致下载失败，请先 `unset HF_HUB_OFFLINE`（或配置 `HF_ENDPOINT=https://hf-mirror.com`）后重试；也可手动下载 `model.pt` 并用 `--lingbot-model /path/to/model.pt`。
+
+### 3. Lotus：扩散式单目深度（仿射不变）+ 度量锚点
+
+```bash
+git clone https://github.com/EnVision-Research/Lotus.git    # 官方仓库（无 pip 包）
+pip install torch torchvision diffusers transformers accelerate safetensors
+pip install --no-deps -e /path/to/2eyes                     # 或设置 PYTHONPATH 指向 2eyes/src
+
+# Lotus 输出仿射不变深度：自动用 Depth Pro 2-S 作为度量锚点做逐帧最小二乘对齐
+2eyes serve --source mono --mono-model lotus --lotus-repo /path/to/Lotus --align-model depthpro2-s
+# 也可用环境变量 LOTUS_REPO 指定仓库目录；--lotus-model 可换权重（默认 jingheya/lotus-depth-d-v1-0）
+```
+
+- 依赖版本提示：Lotus 官方 `pipeline.py` 基于 diffusers 0.28 / transformers 4.40 编写；已验证可用的较新组合为 **torch 2.5.1 + torchvision 0.20.1 + diffusers 0.35.2 + transformers 4.57.3 + accelerate 1.10.1**。它与 Depth Pro 2（要求 torch ≥ 2.7）的依赖可能冲突，建议为 Lotus 使用独立环境（`--align-model` 的锚点模型需在同一进程中可用）。本项目的 CI 不安装这些可选重依赖，Lotus 相关重型测试会自动跳过。
+- MPS 兼容：Lotus 预处理里的双线性抗锯齿上采样在部分 torch 版本的 MPS 上未实现；`twoeyes.foundation` 会自动设置 `PYTORCH_ENABLE_MPS_FALLBACK=1`，失败时回退 CPU 重试。
+- 实测（M4 Pro MPS + torch 2.5.1）：首次约 13 s，之后约 **4 s/帧**（640×480）；与 Depth Pro 2 锚点在同一室内场景的中位相对误差约 **7%**（远处玻璃窗低估更明显），说明它作为“结构补充/对比后端”可用，但精度受场景影响。
+- 若不提供度量锚点（`--align-model none`），Lotus 无法给出米制测距，2eyes 会直接给出明确报错。
+
+### 4. 状态字段与接口变化
+
+`/api/status` 新增：`model`（单目模型名，如 `depthpro2-s`、`lotus + depthpro2-s`）、`refiner`（`lingbot` 或 `null`）、`refiner_model`（如 `lingbot-depth-pretrain-vitl-14-v0.5`）。单目模式 `source` 与 `mode` 为 `"mono"`、`native_depth: true`、`baseline_m: null`、`calibrated: true`（内参由模型焦距动态更新）；`/api/measure` 直接基于米制深度图计算。
+
 ## 命令行参考
 
 ```
@@ -296,7 +377,7 @@ OpenNI2 不暴露该相机的出厂内参。2eyes 使用 `fx = fy = 520 px`、�
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--source {camera,demo,astra}` | `camera` | 双 USB 摄像头 / 合成演示场景 / Orbbec Astra 原生深度 |
+| `--source {camera,demo,astra,mono}` | `camera` | 双 USB 摄像头 / 合成演示场景 / Orbbec Astra 原生深度 / 单摄像头 + AI 单目深度 |
 | `--left N` / `--right N` | `0` / `1` | 左右目摄像头索引 |
 | `--calib PATH` | 自动 | `camera` 默认查找 `./calibration.json`；`demo` 默认使用内置合成标定 |
 | `--width` / `--height` / `--fps` | 640 / 480 / 30 | 采集（或演示）分辨率与帧率 |
@@ -312,6 +393,11 @@ OpenNI2 不暴露该相机的出厂内参。2eyes 使用 `fx = fy = 520 px`、�
 | `--demo-fps` / `--demo-focal` / `--demo-baseline` | 24 / 520 / 0.06 | 合成场景帧率、焦距（px）、基线（m） |
 | `--openni-dist DIR` | 自动 | Astra 的 OpenNI2 运行时目录（`$ASTRA_OPENNI2_DIST` → `~/.local/share/2eyes/astra/openni2`） |
 | `--astra-focal PX` | 520 | Astra 配准后相机的焦距（像素），影响点云 / 斜向距离 |
+| `--mono-model NAME` | `depthpro2-s` | 单目模型：`depthpro2-s/b/l/h`（Apple Depth Pro 2）或 `lotus` |
+| `--align-model NAME` | `depthpro2-s` | 仿射模型（Lotus）的度量锚点模型；`none` 禁用（Lotus 将报错） |
+| `--lotus-repo DIR` / `--lotus-model ID` | 环境变量 `LOTUS_REPO` / `jingheya/lotus-depth-d-v1-0` | Lotus 官方仓库目录与权重 |
+| `--refine {none,lingbot}` | `none` | 深度增强模型：`lingbot` 启用 LingBot-Depth 补全/细化 |
+| `--lingbot-model PATH_OR_ID` | `robbyant/lingbot-depth-pretrain-vitl-14-v0.5` | LingBot-Depth 权重（HF 仓库 ID、本地 model.pt 或目录；2.0 权重发布后可指向它） |
 
 `serve` 额外参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8737`）、`--record-dir`（默认 `recordings`）、`--jpeg-quality`（30~95，默认 80）、`--verbose`。
 
@@ -353,6 +439,9 @@ curl -s -o snap.jpg "http://127.0.0.1:8737/api/snapshot?view=all"
 > ⚠️ 服务**没有鉴权**。默认绑定 `127.0.0.1` 仅本机可用；如确需局域网访问，请用 `--host 0.0.0.0` 并自行确认网络环境可信，切勿直接暴露到公网。
 
 > `--source astra` 时：`/api/status` 的 `source` 与 `mode` 为 `"astra"`、`native_depth: true`、`baseline_m: null`、`calibrated: true`；`/api/measure` 直接读取相机深度（`disparity_px` 为 `null`）；`/api/snapshot?view=all` 为「彩色 + 深度」两联图（1280×480）；`/stream/right` 返回占位图，前端会自动隐藏右目面板。
+> `--source mono` 时：`source` 与 `mode` 为 `"mono"`，`model` 为单目模型名，`focal_px` 随模型焦距估计更新；界面模式为「单目深度 AI」，同样是「彩色 + 深度」两面板。启用 `--refine lingbot` 时状态额外包含 `refiner: "lingbot"` 与 `refiner_model`；双摄/演示模式下增强后的深度测距仍可用（`disparity_px` 为 `null`）。
+
+![2eyes 单目深度 AI 模式（Apple Depth Pro 2-S）](docs/mono-screenshot.png)
 
 ## 离线处理图像对
 
@@ -467,6 +556,25 @@ print(pipeline.measure(320, 240).distance_m) # 米
 pipeline.close()
 ```
 
+AI 深度模型（可选依赖）：
+
+```python
+from twoeyes.foundation import DepthPro2Estimator, LingBotRefiner, LotusEstimator, MonocularSource
+
+# 单目：任意一个摄像头 → 米制深度（MonocularSource 也接受已有的 CameraSource 或假相机用于测试）
+est = DepthPro2Estimator("depthpro2-s").load()
+pred = est.predict(color_bgr)          # pred.depth: (H,W) 米；pred.focal_px: 自动估计的焦距
+with MonocularSource(camera_index=0, model="depthpro2-s") as ...   # 或直接交给 LivePipeline(source, None)
+
+# 深度增强：对任一已有米制深度做补全
+refiner = LingBotRefiner().load()
+refined_m = refiner.refine(color_bgr, raw_depth_m, calibration)     # 0=空洞，返回米制深度
+
+# Lotus：仿射深度 + Depth Pro 2 尺度锚点（MonocularSource 自动逐帧对齐）
+src = MonocularSource(camera_index=0, model="lotus", model_kwargs={"lotus_repo": "/path/to/Lotus"},
+                      align_model="depthpro2-s")
+```
+
 更多示例见 [`examples/demo_depth.py`](examples/demo_depth.py) 与 [`examples/live_dual_camera.py`](examples/live_dual_camera.py)。
 
 ## 项目结构
@@ -485,13 +593,15 @@ pipeline.close()
 │   ├── server.py         # Web 服务（标准库 http.server + MJPEG + JSON API）
 │   ├── demo.py           # 合成双目演示场景与内置标定
 │   ├── astra.py          # Orbbec Astra 原生深度源（OpenNI2，可选）
+│   ├── foundation.py     # AI 深度模型：Depth Pro 2 / LingBot-Depth / Lotus + 单目数据源
 │   ├── cli.py            # 2eyes 命令行
 │   ├── errors.py         # 异常类型
 │   └── static/           # Web 前端（index.html / style.css / app.js）
-├── tests/                # 118 项 pytest 测试
+├── tests/                # 137 项 pytest 测试
 ├── examples/             # 可运行示例
 ├── docs/screenshot.png   # Web 界面截图（双摄 / 演示模式）
 ├── docs/astra-screenshot.png  # Web 界面截图（Astra 原生深度模式）
+├── docs/mono-screenshot.png   # Web 界面截图（单目深度 AI：Apple Depth Pro 2-S）
 ├── .github/workflows/    # GitHub Actions CI
 ├── pyproject.toml
 ├── LICENSE               # MIT
@@ -510,6 +620,7 @@ pytest -q
 - 测试全部使用合成数据与随机端口上的本地 HTTP 服务，**不需要真实摄像头**。
 - 覆盖内容：合成棋盘格检测与标定精度（基线误差 < 2 mm）、SGBM/BM 恒定视差平面精度、demo 场景深度（球 0.6 m / 墙 1.6 m）、点云过滤与 PLY 格式、测距与无效原因、管线录像/设置/错误处理、HTTP API 与 MJPEG 流、CLI 端到端；Astra 原生深度模式（内参、原生深度测距、合成原生帧管线与 Web API、OpenNI2 路径解析、缺依赖报错）。
 - 真实 Astra 硬件的烟测（`test_real_astra_smoke`）在缺少 `openni` 绑定、OpenNI2 运行时或相机时自动跳过，因此 CI 与无硬件环境不受影响。
+- AI 深度模型（`tests/test_foundation.py`）：仿射尺度对齐、模型工厂、缺依赖报错、假估计器 + 假相机的单目源（含 Lotus 对齐路径）、管线 `mono` 源与 LingBot 增强（原生/立体两种管线）、CLI 参数；真实模型烟测（Depth Pro 2 / LingBot / Lotus）在缺少依赖、权重或环境时自动跳过。本机实测 136 passed + 1 skipped（Lotus 重型测试因工作区虚拟环境未装 diffusers 而跳过；已在独立 conda 环境手动验证）。
 - `.github/workflows/ci.yml` 在 Python 3.10 / 3.11 / 3.12 上运行 `pytest -q`（使用 `opencv-python-headless`）。
 
 欢迎参与贡献，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
@@ -521,12 +632,16 @@ pytest -q
 - 未标定时无法测距/生成点云（`run`/`serve` 会提示先标定）；`--source demo` 使用合成标定，仅用于体验与测试。
 - WLS 滤波需要 `opencv-contrib-python`，未安装时启用 `--wls` 会给出明确报错。
 - Astra 原生深度模式（`--source astra`）只验证了初代 Orbbec Astra（`2bc5:0401`）；依赖可选的 `openni` 绑定与 OpenNI2 运行时，Apple Silicon macOS 需自行编译社区 OpenNI2 arm64 补丁版本；内置相机内参为典型值（`fx=520 px`），需要精确点云时请用 `--astra-focal` 或自定义内参 JSON；不支持与其 IR 流同时使用。
+- AI 深度模型：权重与依赖均不随仓库分发，首次使用需联网下载（离线环境请预先准备缓存或本地权重）；**Depth Pro 2 的代码与权重为 Apple 科研用途许可（非商用）**；LingBot-Depth 重量级（MPS 上约 0.4 fps，CUDA 推荐），且 **2.0 权重截至 2026-12 尚未公开发布**，当前接入的是公开的 v0.5 权重；Lotus 不是 Apple 模型、依赖较旧/特定版本的 diffusers 与 transformers，且必须借助度量锚点才能测距（远距离精度有限）；单目 AI 深度是估计值，不等同于标定双目的几何测量，精度随场景/模型变化。
+- `twoeyes.foundation` 仅在 `load()` 时惰性导入 torch 等重依赖；`--source mono` 的 UVC 摄像头仍受系统相机权限（macOS TCC）限制。
 - Web 服务无鉴权，仅适合本机或可信局域网使用。
 - 项目处于 Alpha 阶段，API 与默认参数可能调整；暂不支持多相机阵列、SLAM、三维重建或目标检测。
 
 ## Roadmap
 
 - [x] Orbbec Astra 初代原生深度源（OpenNI2，`--source astra`）
+- [x] AI 深度模型：Apple Depth Pro 2 单目度量深度、LingBot-Depth 深度增强、Lotus 仿射深度 + 尺度对齐
+- [ ] LingBot-Depth 2.0 权重发布后的一键切换与基准（接口已预留 `--lingbot-model`）
 - [ ] 离线视频文件 / 视频对处理
 - [ ] Web 界面增加点云预览（Three.js）
 - [ ] WLS 之外更多视差后处理（引导滤波、置信度图）

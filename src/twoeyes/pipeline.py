@@ -59,12 +59,16 @@ class LivePipeline:
         depth_enabled: bool = True,
         colormap: str = "turbo",
         max_depth_m: float | None = None,
+        refiner: Any = None,
     ) -> None:
         if colormap not in COLORMAPS:
             raise TwoEyesError(f"不支持的 colormap：{colormap!r}（可选：{', '.join(COLORMAPS)}）")
         self.source = source
         self.source_kind = str(getattr(source, "kind", "camera"))
-        #: 原生深度源（如 Orbbec Astra）直接提供深度图，跳过校正与立体匹配
+        #: 可选深度增强模型（如 LingBot-Depth）：对每帧深度图做补全/细化
+        self.refiner = refiner
+        self.refined_depth = refiner is not None
+        #: 原生深度源（如 Orbbec Astra / 单目 AI 深度源）直接提供深度图，跳过校正与立体匹配
         self.native_depth = bool(getattr(source, "native_depth", False))
         if self.native_depth and calibration is None:
             calibration = getattr(source, "calibration", None)
@@ -116,6 +120,8 @@ class LivePipeline:
         self._error = None
         self._stop.clear()
         self._started_at = time.monotonic()
+        if self.refiner is not None:
+            self.refiner.load()
         self.source.start()
         self._thread = threading.Thread(target=self._run, name="2eyes-pipeline", daemon=True)
         self._thread.start()
@@ -197,6 +203,20 @@ class LivePipeline:
             if self.rectifier is not None:
                 left, right = self.rectifier.rectify(left, right)
             depth = self.depth_engine.compute(left, right) if self.depth_engine is not None else None
+        if self.refiner is not None and depth is not None:
+            try:
+                refined = self.refiner.refine(left, depth.depth, self.calibration)
+            except TwoEyesError:
+                raise
+            except Exception as exc:
+                raise TwoEyesError(f"深度增强失败：{exc}") from exc
+            refined = np.asarray(refined, dtype=np.float32)
+            refined_valid = np.isfinite(refined) & (refined > 0.0)
+            depth = DepthResult(
+                disparity=np.zeros(refined.shape, dtype=np.float32),
+                depth=np.where(refined_valid, refined, 0.0).astype(np.float32),
+                valid=refined_valid,
+            )
         now = time.monotonic()
         if self._last_time is not None and now > self._last_time:
             inst = 1.0 / (now - self._last_time)
@@ -274,7 +294,7 @@ class LivePipeline:
             calibration = self.calibration
         if frame is None:
             return None
-        if self.native_depth:
+        if self.native_depth or self.refined_depth:
             return measure_depth_pixel(frame.depth, calibration, u, v, max_depth_m=max_depth, patch_radius=patch_radius)
         return measure_pixel(frame.depth, calibration, u, v, max_depth_m=max_depth, patch_radius=patch_radius)
 
@@ -421,7 +441,7 @@ class LivePipeline:
     @property
     def mode(self) -> str:
         if self.native_depth:
-            return "astra"
+            return "astra" if self.source_kind == "astra" else self.source_kind
         if self.source_kind == "demo":
             return "demo"
         if self.calibration is not None:
@@ -438,6 +458,9 @@ class LivePipeline:
                 "source": self.source_kind,
                 "mode": self.mode,
                 "native_depth": bool(self.native_depth),
+                "model": getattr(self.source, "model_label", None),
+                "refiner": getattr(self.refiner, "name", None) if self.refiner is not None else None,
+                "refiner_model": getattr(self.refiner, "model_label", None) if self.refiner is not None else None,
                 "calibrated": calib is not None,
                 "depth_enabled": bool(self.depth_enabled),
                 "width": int(calib.image_size[0]) if calib is not None else (int(frame.left.shape[1]) if frame is not None else 0),
