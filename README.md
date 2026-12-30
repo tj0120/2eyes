@@ -80,7 +80,7 @@ flowchart LR
 要求：Python ≥ 3.10，OpenCV ≥ 4.8，NumPy ≥ 1.24。
 
 ```bash
-git clone https://github.com/<your-name>/2eyes.git
+git clone https://github.com/tj0120/2eyes.git
 cd 2eyes
 
 python -m venv .venv

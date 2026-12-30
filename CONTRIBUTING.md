@@ -5,7 +5,7 @@
 ## 开发环境
 
 ```bash
-git clone https://github.com/<your-name>/2eyes.git
+git clone https://github.com/tj0120/2eyes.git
 cd 2eyes
 python -m venv .venv
 source .venv/bin/activate
