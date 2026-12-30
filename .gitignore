@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.pip-cache/
+.uv-cache/
+
+# 2eyes runtime output
+recordings/
+snapshots/
+*.ply
+*.mp4
+*.avi
+*.log
+
+# Calibration / private captures（示例参数由 tests、docs 生成，不入库）
+captures/
+out/
+calibration.json
+calibration_*.json
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

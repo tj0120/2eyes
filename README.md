@@ -1,0 +1,433 @@
+# 2eyes · 开源双目摄像头立体视觉工具包
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](https://www.python.org/)
+[![OpenCV 4.8+](https://img.shields.io/badge/OpenCV-4.8%2B-5C3EE8.svg)](https://opencv.org/)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+
+> 两个普通 USB 摄像头，一套完整闭环：**棋盘格标定 → 立体校正 → SGBM 深度 → 点云 → 点击测距 → OpenCV 窗口 / Web 实时预览**。
+> 纯 Python + OpenCV，标准库实现的 Web 服务，无硬件也能用内置合成场景一键体验。
+
+![2eyes Web 实时预览界面](docs/screenshot.png)
+
+## 目录
+
+- [特性](#特性)
+- [系统架构](#系统架构)
+- [安装](#安装)
+- [快速开始（无需硬件）](#快速开始无需硬件)
+- [真实双摄：四步跑通](#真实双摄四步跑通)
+- [命令行参考](#命令行参考)
+- [Web 界面与 HTTP API](#web-界面与-http-api)
+- [离线处理图像对](#离线处理图像对)
+- [原理与调参](#原理与调参)
+- [Python API](#python-api)
+- [项目结构](#项目结构)
+- [测试与开发](#测试与开发)
+- [已知限制](#已知限制)
+- [Roadmap](#roadmap)
+- [许可证](#许可证)
+
+## 特性
+
+- **双 USB 摄像头同步采集**：每个摄像头独立线程持续取帧，自动配对最新帧并记录两目时间戳差 `sync_ms`；支持 `MJPG` 等高带宽格式、采集后端选择、预热帧与缓冲区设置。
+- **棋盘格标定**：实时采集（空格抓拍）或离线图像目录两种方式；`findChessboardCornersSB` + 经典检测回退、自动统一角点顺序、输出内参/畸变/外参/校正参数、单目与双目重投影 RMS、估计基线；结果保存为可读 JSON。
+- **立体校正**：`stereoRectify(CALIB_ZERO_DISPARITY, alpha=0)` + 重映射，左右目逐行对齐。
+- **深度估计**：SGBM（默认，3WAY 模式）与 BM 两种匹配器，视差中值滤波、无效像素掩码、深度换算；安装 `opencv-contrib-python` 后可开启 WLS 滤波。
+- **点云**：深度图反投影为带 RGB 颜色的点云，支持步长降采样、体素降采样、深度范围过滤，导出 ASCII / 二进制 PLY。
+- **点击测距**：左目画面任意像素邻域取中值视差，换算为深度 Z、三维坐标 (X, Y, Z) 与到光心的直线距离（米）。
+- **OpenCV 实时窗口**：左目 / 右目 / 深度伪彩三联显示，鼠标点击测距、切换配色、截图、录像。
+- **Web 实时预览界面**：`MJPEG` 三路视频流 + JSON API，浏览器中点击画面测距、切换配色与最大深度、录制 MP4、下载快照；前端零外部依赖，可离线使用。
+- **合成演示源**：内置 640×480 合成双目场景（1.6 m 纹理墙 + 0.6 m 摆动的彩色球），自带匹配的标定参数，没有相机也能完整跑通深度、测距、点云与 Web 预览。
+- **可测试**：103 项 pytest 测试，覆盖标定求解、深度精度、点云、测距、管线、HTTP API 与 CLI；GitHub Actions 在 Python 3.10 / 3.11 / 3.12 上运行。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    A[左目摄像头] --> C[StereoCameraSource<br/>双线程取帧 + 时间戳]
+    B[右目摄像头] --> C
+    C --> D[StereoRectifier<br/>去畸变 + 行对齐]
+    D --> E[StereoDepth<br/>SGBM / BM → 视差 → 深度]
+    E --> F[measure_pixel<br/>像素测距]
+    E --> G[depth_to_pointcloud<br/>PLY 点云]
+    E --> H[LivePipeline<br/>后台处理 + 最新帧缓存]
+    H --> I[OpenCV 实时窗口<br/>viewer.py]
+    H --> J[Web 预览<br/>server.py: MJPEG + JSON API]
+    K[Calibration<br/>calibration.json] --> D
+    K --> E
+    K --> F
+```
+
+核心模块：
+
+| 模块 | 职责 |
+| --- | --- |
+| `twoeyes.capture` | `CameraSource` / `StereoCameraSource`（真实双摄）、`DemoSource`（合成源） |
+| `twoeyes.calibration` | 角点检测、`calibrate_from_corners` / `calibrate_from_images`、`Calibration` 数据类与 JSON 读写 |
+| `twoeyes.rectify` | `StereoRectifier`：左右目重映射 |
+| `twoeyes.depth` | `DepthConfig`、`StereoDepth`、`disparity_to_depth`、`colorize_depth` |
+| `twoeyes.cloud` | `depth_to_pointcloud`、`PointCloud.write_ply` |
+| `twoeyes.measure` | `measure_pixel` → `Measurement` |
+| `twoeyes.pipeline` | `LivePipeline`：后台线程消费数据源，提供最新帧、测距、录像、点云与状态 |
+| `twoeyes.viewer` | `run_viewer`：OpenCV 交互窗口 |
+| `twoeyes.server` | `WebApp`、`TwoEyesHTTPServer`、`attach_pipeline_server`、`static/` 前端 |
+| `twoeyes.demo` | `DemoScene`：合成双目场景 |
+| `twoeyes.cli` | `2eyes` 命令行入口 |
+
+## 安装
+
+要求：Python ≥ 3.10，OpenCV ≥ 4.8，NumPy ≥ 1.24。
+
+```bash
+git clone https://github.com/<your-name>/2eyes.git
+cd 2eyes
+
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+
+pip install -e .                   # 仅运行
+# 或安装开发/测试依赖：
+pip install -e ".[dev]"
+```
+
+可选：
+
+```bash
+# WLS 视差滤波（--wls / use_wls=True）需要 contrib 模块
+pip install -e ".[wls]"            # 即 opencv-contrib-python
+```
+
+> 说明：`opencv-python` 自带 GUI，可弹出实时窗口；服务器环境只需 `pip install opencv-python-headless` 并可用 `2eyes serve`、`2eyes depth` 与全部库功能（实时窗口不可用，请用 Web 预览）。
+
+## 快速开始（无需硬件）
+
+```bash
+# 方式一：Web 实时预览（无需标定文件，自动使用内置合成标定）
+2eyes serve --source demo
+# 浏览器打开 http://127.0.0.1:8737/ ，点击左目画面任意位置测距：
+#   彩色球 ≈ 0.60 m，背景墙 ≈ 1.60 m（Z 约 1.6 m，斜向距离更大）
+
+# 方式二：OpenCV 实时窗口
+2eyes run --source demo
+
+# 方式三：离线跑一遍 Python API 示例（输出深度图 + PLY 点云）
+python examples/demo_depth.py out
+```
+
+演示场景中球在 0.6 m、墙在 1.6 m，深度图的有效像素比例约 87%，可以直接核对测距是否准确。
+
+## 真实双摄：四步跑通
+
+### 1. 找到两个摄像头
+
+```bash
+2eyes devices
+```
+
+输出示例：
+
+```
+索引    分辨率        帧率    后端
+0       1280×720      30.0    AVFOUNDATION
+1       1280×720      30.0    AVFOUNDATION
+```
+
+- 建议使用**两个同型号** UVC 摄像头（同分辨率、同视野更利于标定）。
+- USB 带宽不足导致高分辨率掉帧时，加 `--fourcc MJPG`：`2eyes calibrate --live --left 0 --right 1 --fourcc MJPG`。
+- macOS 首次访问摄像头需在「系统设置 → 隐私与安全性 → 相机」中授权终端；Linux 使用 `v4l2`，Windows 使用 `dshow`/`msmf`（可用 `--backend` 指定）。
+
+### 2. 打印棋盘格
+
+- 默认 `--pattern 9x6` 指**内角点数**：9 列 × 6 行内角点，对应 **10 × 7 个方格**的棋盘格。
+- 打印后**实际测量**方格边长（例如 25 mm），换算成米传入 `--square`（默认 `0.025`）。
+- 把棋盘格贴在平整硬板上，避免弯曲。
+
+### 3. 标定
+
+**实时标定（推荐）**：
+
+```bash
+2eyes calibrate --live --left 0 --right 1 --pattern 9x6 --square 0.025 --samples 20 -o calibration.json
+```
+
+- 把棋盘格完整举在左右目共同视野内，识别成功时画面上方的提示会变绿，按 **空格** 采集一对图像。
+- 多次变换棋盘格的位置、距离与倾斜角度，尽量让棋盘格出现在画面不同区域（四角也要覆盖），建议采集 **15~25 对**。
+- 采集过程中保持棋盘格静止、清晰；按 **Enter** 提前用已采集的图像完成标定，按 **Esc/q** 取消。
+
+**离线标定**（已有左右目图像目录，文件名排序后一一对应）：
+
+```bash
+2eyes calibrate --left-dir captures/left --right-dir captures/right --pattern 9x6 --square 0.025 -o calibration.json
+```
+
+标定完成后会打印质量指标并写出 `calibration.json`：
+
+```
+标定完成，已保存：calibration.json
+  使用图像对：20/20
+  图像尺寸：  640×480
+  左目 RMS：  0.31 px      右目 RMS：0.28 px
+  双目 RMS：  0.42 px      估计基线：60.1 mm
+  校正焦距：  520.3 px
+```
+
+- 真实相机单目/双目重投影误差一般应 **< 1 px**，超过时工具会提示重新采集。
+- `估计基线` 应与两个镜头中心的实际间距接近，可用于核对标定是否合理。
+- 如果出现「基线方向 T[0] > 0」警告，说明左右目顺序填反了，请交换 `--left/--right` 后重新标定。
+- 标定时的采集分辨率必须与后续运行时一致；若运行时尺寸不同，`StereoRectifier` 会自动缩放到标定尺寸。
+
+### 4. 实时预览与测距
+
+```bash
+# OpenCV 窗口
+2eyes run --left 0 --right 1 --calib calibration.json
+
+# 或 Web 界面（浏览器打开 http://127.0.0.1:8737/）
+2eyes serve --left 0 --right 1 --calib calibration.json
+```
+
+OpenCV 窗口快捷键与鼠标操作：
+
+| 操作 | 功能 |
+| --- | --- |
+| 鼠标左键点击左目画面 | 测距（显示距离，单位 m） |
+| `q` / `Esc` | 退出 |
+| `c` | 循环切换深度伪彩色映射 |
+| `d` | 显示 / 隐藏深度面板 |
+| `s` | 截图保存 PNG 到 `snapshots/` |
+| `r` | 开始 / 停止录像（MP4，保存到 `recordings/`） |
+
+`run` 还支持 `--record out.mp4`（启动即自动录制）、`--no-depth`（只显示双目画面）、`--max-depth`、`--num-disparities`、`--block-size`、`--matcher bm`、`--wls`、`--colormap` 等参数。
+
+## 命令行参考
+
+```
+2eyes [--version] <命令> [选项]
+
+命令：
+  devices     列出本机可用摄像头
+  calibrate   棋盘格标定（实时采集或离线图像目录）
+  run         OpenCV 实时窗口（双目 + 深度 + 点击测距 + 录像）
+  serve       Web 实时预览界面（MJPEG + 点击测距 + 录像/快照 API）
+  depth       离线处理一对已标定图像：输出深度伪彩图与 PLY 点云
+```
+
+常用参数（`run` 与 `serve` 共用）：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--source {camera,demo}` | `camera` | 真实双摄 / 合成演示场景 |
+| `--left N` / `--right N` | `0` / `1` | 左右目摄像头索引 |
+| `--calib PATH` | 自动 | `camera` 默认查找 `./calibration.json`；`demo` 默认使用内置合成标定 |
+| `--width` / `--height` / `--fps` | 640 / 480 / 30 | 采集（或演示）分辨率与帧率 |
+| `--fourcc` / `--backend` | 无 | 像素格式（如 `MJPG`）与采集后端（`avfoundation`/`v4l2`/`dshow` 等） |
+| `--matcher {sgbm,bm}` | `sgbm` | 立体匹配算法 |
+| `--num-disparities N` | 64 | 视差搜索范围（16 的倍数），越大越能测近处、越慢 |
+| `--block-size N` | 9 | 匹配块大小（奇数），越大越平滑但细节越少 |
+| `--max-depth M` | 5.0 | 最大测距距离 / 深度图量程（米） |
+| `--min-depth M` | 0.05 | 点云最小深度（米） |
+| `--colormap NAME` | `turbo` | `turbo/viridis/plasma/inferno/jet/magma/rainbow/hot` |
+| `--wls` | 关 | WLS 视差滤波（需 `opencv-contrib-python`） |
+| `--no-depth` | 关 | 关闭深度计算，仅显示双目视频 |
+| `--demo-fps` / `--demo-focal` / `--demo-baseline` | 24 / 520 / 0.06 | 合成场景帧率、焦距（px）、基线（m） |
+
+`serve` 额外参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8737`）、`--record-dir`（默认 `recordings`）、`--jpeg-quality`（30~95，默认 80）、`--verbose`。
+
+`depth` 额外参数：`--left` / `--right`（必填图像路径）、`--calib`、`--out-dir`（默认 `out`）、`--ply`、`--stride`（点云步长，默认 1）、`--voxel`（体素边长，默认 0 关闭）、`--binary-ply`、`--measure U,V`。
+
+## Web 界面与 HTTP API
+
+`2eyes serve` 默认只监听 `127.0.0.1`，包含三路 MJPEG 实时流：
+
+- `/stream/left`、`/stream/right`：校正后的左右目彩色画面
+- `/stream/depth`：深度伪彩图（无效像素为黑色；未标定时为占位图）
+
+页面功能：点击左目画面测距（显示距离、视差、深度、三维坐标、采样点数与像素坐标）、切换深度伪彩映射、调整最大深度、开始/停止 MP4 录像、下载单路或三合一快照；状态栏实时显示模式（演示/已标定/未标定）、FPS、分辨率、基线；断流 2 秒后自动重连，服务不可达时显示离线状态并持续重试。
+
+HTTP API：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/` | 单页前端 |
+| `GET` | `/static/<file>` | 前端静态资源（`index.html` / `style.css` / `app.js`） |
+| `GET` | `/stream/left\|right\|depth` | `multipart/x-mixed-replace` MJPEG 流 |
+| `GET` | `/api/status` | 运行状态：`mode`、`calibrated`、`depth_enabled`、`width`、`height`、`fps`、`baseline_m`、`focal_px`、`max_depth_m`、`colormap`、`sync_ms`、`recording`、`record_path`、`frames`、`uptime_s`、`error`、`version` |
+| `GET` | `/api/measure?u=320&v=240` | 左目校正图像素测距；返回 `valid`、`distance_m`、`depth_m`、`disparity_px`、`point{x,y,z}`、`samples`、`reason`（无效原因：`out_of_range` / `no_disparity` / `too_far`）、`error` |
+| `POST` | `/api/settings` | JSON：`{"colormap": "viridis"}` 和/或 `{"max_depth_m": 4.0}`，立即生效 |
+| `POST` | `/api/record` | JSON：`{"action": "start"}` / `{"action": "stop"}`；返回 `recording`、`path`、`elapsed_s` |
+| `GET` | `/api/snapshot?view=left\|right\|depth\|all` | 下载 JPEG 快照（`all` 为左/右/深度三联图） |
+| `GET` | `/healthz` | 健康检查 |
+
+示例：
+
+```bash
+curl -s http://127.0.0.1:8737/api/status
+curl -s "http://127.0.0.1:8737/api/measure?u=120&v=80"
+curl -s -X POST http://127.0.0.1:8737/api/settings -H 'Content-Type: application/json' -d '{"colormap":"viridis","max_depth_m":3.0}'
+curl -s -X POST http://127.0.0.1:8737/api/record -H 'Content-Type: application/json' -d '{"action":"start"}'
+curl -s -o snap.jpg "http://127.0.0.1:8737/api/snapshot?view=all"
+```
+
+> ⚠️ 服务**没有鉴权**。默认绑定 `127.0.0.1` 仅本机可用；如确需局域网访问，请用 `--host 0.0.0.0` 并自行确认网络环境可信，切勿直接暴露到公网。
+
+## 离线处理图像对
+
+```bash
+2eyes depth --left left.png --right right.png --calib calibration.json \
+    --out-dir out --colormap turbo --max-depth 5.0 --stride 2 --measure 320,240
+```
+
+输出：
+
+- `out/depth.png`：深度伪彩图（近处暖色、远处冷色，无效像素黑色）
+- `out/pointcloud.ply`：带 RGB 颜色的点云，可用 MeshLab、CloudCompare、Open3D 等查看
+- 终端打印有效像素比例、中值深度、耗时与点云点数；带 `--measure U,V` 时额外输出该像素的测距 JSON
+
+左右图像应为**同一分辨率、大致行对齐**的原始（或已校正）图像；工具会按标定参数自动校正后再计算深度。
+
+## 原理与调参
+
+### 深度公式
+
+```
+depth = f_x × B / d
+```
+
+- `f_x`：校正后左目焦距（像素），取自 `P1[0,0]`
+- `B`：基线（米），`‖T‖`
+- `d`：左目到右目的水平视差（像素）
+
+由 `stereoRectify` 得到投影矩阵 `P1/P2` 与重投影矩阵 `Q`，`X = (u - c_x)·Z / f_x`、`Y = (v - c_y)·Z / f_y`、`Z` 为深度。测距结果给出的 `distance_m = √(X² + Y² + Z²)` 是目标到相机光心的直线距离，因此大于 `Z`（画面边缘尤其明显）。
+
+### 视差误差 → 深度误差
+
+一像素视差误差对应的深度误差约为 `ΔZ ≈ Z² / (f_x · B)`。例如 `f=520 px`、`B=60 mm`：
+
+| 目标深度 | 1 px 视差误差约合深度误差 |
+| --- | --- |
+| 0.6 m | 1.2 cm |
+| 1.6 m | 8.4 cm |
+| 3.0 m | 29 cm |
+| 5.0 m | 80 cm |
+
+因此：**基线越大、焦距越长、目标越近，测距越准**；小基线双摄在 3 m 以外误差迅速增大。
+
+### 可测范围与 `num_disparities`
+
+- 最近可测深度约 `f_x × B / (num_disparities - 1)`；默认 `num_disparities=64`、`f=520`、`B=0.06 m` 时约 **0.5 m**，想让近处物体可测就加大该值（16 的倍数，同时变慢）。
+- 最远距离由 `--max-depth` 限制（默认 5 m，也是深度图 / 测距 / 点云的截断距离）。
+- SGBM 输出结果中最左侧约 `num_disparities` 列像素视差为 0（无效），属于正常现象。
+
+### 提高深度质量的建议
+
+| 问题 | 建议 |
+| --- | --- |
+| 弱纹理 / 白墙 / 天空出现空洞 | 增加纹理或补光；调小 `uniqueness_ratio`；适当增大 `block_size`（如 11~15） |
+| 噪声点多 | 增大 `speckle_window_size`（默认 100）、开启 `median_blur`（默认 5）；或启用 `--wls`（需 contrib） |
+| 近处物体缺失 | 增大 `--num-disparities`（如 96 / 128） |
+| 帧率太低 | 降低分辨率、减小 `num_disparities` / `block_size`；使用 `--fourcc MJPG`；关闭 WLS |
+| 视差整体偏小/偏大、测距明显不对 | 重新标定；确认左右目索引没有接反；确认运行时分辨率与标定一致 |
+
+`DepthConfig` 还提供 `min_disparity`、`disp12_max_diff`（左右一致性检查）、`pre_filter_cap`、`p1_scale`/`p2_scale`、`min_valid_disparity` 等高级参数，可在 Python 中直接构造。
+
+## Python API
+
+```python
+from twoeyes.calibration import Calibration
+from twoeyes.rectify import StereoRectifier
+from twoeyes.depth import StereoDepth, DepthConfig, colorize_depth
+from twoeyes.measure import measure_pixel
+from twoeyes.cloud import depth_to_pointcloud
+
+calib = Calibration.load("calibration.json")
+left_r, right_r = StereoRectifier(calib).rectify(left_bgr, right_bgr)
+
+engine = StereoDepth(calib, DepthConfig(num_disparities=64, block_size=9, max_depth_m=5.0))
+result = engine.compute(left_r, right_r)          # DepthResult: disparity / depth / valid
+print(result.stats())                             # 有效比例、最小/中值/最大深度
+
+m = measure_pixel(result, calib, 320, 240)        # 像素测距
+print(m.distance_m, m.point_m, m.disparity_px)
+
+cloud = depth_to_pointcloud(result, left_r, calib, stride=2, voxel_size_m=0.01)
+cloud.write_ply("cloud.ply")
+```
+
+实时管线：
+
+```python
+from twoeyes.capture import CameraConfig, StereoCameraSource
+from twoeyes.pipeline import LivePipeline
+from twoeyes.viewer import run_viewer
+
+source = StereoCameraSource(0, 1, CameraConfig(width=640, height=480, fourcc="MJPG"))
+pipeline = LivePipeline(source, Calibration.load("calibration.json"))
+run_viewer(pipeline)                              # 或自行 pipeline.start() 后调用 latest()/measure()
+```
+
+更多示例见 [`examples/demo_depth.py`](examples/demo_depth.py) 与 [`examples/live_dual_camera.py`](examples/live_dual_camera.py)。
+
+## 项目结构
+
+```
+2eyes/
+├── src/twoeyes/
+│   ├── calibration.py    # 标定：角点检测、内参/外参/校正参数、JSON 序列化
+│   ├── capture.py        # 摄像头线程采集、双摄数据源、合成演示源工厂
+│   ├── rectify.py        # 立体校正（重映射）
+│   ├── depth.py          # SGBM/BM 立体匹配、深度换算、伪彩色
+│   ├── cloud.py          # 点云重建与 PLY 导出
+│   ├── measure.py        # 像素测距
+│   ├── pipeline.py       # LivePipeline：后台处理、录像、点云、状态
+│   ├── viewer.py         # OpenCV 实时窗口
+│   ├── server.py         # Web 服务（标准库 http.server + MJPEG + JSON API）
+│   ├── demo.py           # 合成双目演示场景与内置标定
+│   ├── cli.py            # 2eyes 命令行
+│   ├── errors.py         # 异常类型
+│   └── static/           # Web 前端（index.html / style.css / app.js）
+├── tests/                # 103 项 pytest 测试
+├── examples/             # 可运行示例
+├── docs/screenshot.png   # Web 界面截图
+├── .github/workflows/    # GitHub Actions CI
+├── pyproject.toml
+├── LICENSE               # MIT
+├── CONTRIBUTING.md
+├── README.en.md
+└── README.md
+```
+
+## 测试与开发
+
+```bash
+pip install -e ".[dev]"
+pytest -q
+```
+
+- 测试全部使用合成数据与随机端口上的本地 HTTP 服务，**不需要真实摄像头**。
+- 覆盖内容：合成棋盘格检测与标定精度（基线误差 < 2 mm）、SGBM/BM 恒定视差平面精度、demo 场景深度（球 0.6 m / 墙 1.6 m）、点云过滤与 PLY 格式、测距与无效原因、管线录像/设置/错误处理、HTTP API 与 MJPEG 流、CLI 端到端。
+- `.github/workflows/ci.yml` 在 Python 3.10 / 3.11 / 3.12 上运行 `pytest -q`（使用 `opencv-python-headless`）。
+
+欢迎参与贡献，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 已知限制
+
+- **不是硬件同步**：两个普通 UVC 摄像头各自独立取帧，动态物体或快速运动时两目时间差会造成深度误差；状态接口会报告 `sync_ms` 供参考。需要严格同步时请使用支持硬件同步的双目模组。
+- 深度质量受纹理、光照、反光、遮挡与基线限制；弱纹理区域会出现空洞，边缘存在飞点（可使用 `--wls` 改善）。
+- 未标定时无法测距/生成点云（`run`/`serve` 会提示先标定）；`--source demo` 使用合成标定，仅用于体验与测试。
+- WLS 滤波需要 `opencv-contrib-python`，未安装时启用 `--wls` 会给出明确报错。
+- Web 服务无鉴权，仅适合本机或可信局域网使用。
+- 项目处于 Alpha 阶段，API 与默认参数可能调整；暂不支持多相机阵列、SLAM、三维重建或目标检测。
+
+## Roadmap
+
+- [ ] 离线视频文件 / 视频对处理
+- [ ] Web 界面增加点云预览（Three.js）
+- [ ] WLS 之外更多视差后处理（引导滤波、置信度图）
+- [ ] 自动采集姿态引导（覆盖度提示）
+- [ ] 标定结果可视化（极线检查、重投影误差分布）
+- [ ] 多语言 README 与更多示例（ROS 2 节点、Open3D 可视化）
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。使用 OpenCV、NumPy 等第三方库时请遵守其各自许可证。

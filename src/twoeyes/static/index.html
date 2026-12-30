@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#050b0d">
+  <meta name="description" content="2eyes 双目立体视觉工作台：实时查看左目、右目与伪彩色深度图，点击画面即可测量距离。">
+  <title>2eyes · 双目立体视觉工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Crect%20width='32'%20height='32'%20rx='8'%20fill='%23071013'/%3E%3Ccircle%20cx='10.5'%20cy='16'%20r='5'%20fill='none'%20stroke='%235be9c6'%20stroke-width='2'/%3E%3Ccircle%20cx='21.5'%20cy='16'%20r='5'%20fill='none'%20stroke='%23ffb35c'%20stroke-width='2'/%3E%3Ccircle%20cx='10.5'%20cy='16'%20r='1.4'%20fill='%235be9c6'/%3E%3Ccircle%20cx='21.5'%20cy='16'%20r='1.4'%20fill='%23ffb35c'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="bg-grain" aria-hidden="true"></div>
+
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <!-- Inline icon sprite: no network requests, works fully offline -->
+  <svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v10.5m0 0 3.8-3.8M12 14.5 8.2 10.7"/><path d="M5 19.5h14"/></symbol>
+    <symbol id="i-stack" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="11" height="11" rx="2.2"/><path d="M8.5 20.5h9.8a2.2 2.2 0 0 0 2.2-2.2V8.5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2 3.6 19h16.8L12 4.2Z"/><path d="M12 9.6v4.6"/><circle cx="12" cy="16.6" r=".9" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-wifi-off" viewBox="0 0 24 24"><path d="m4 4 16 16"/><path d="M8.4 8.9A9.2 9.2 0 0 1 19 10.6"/><path d="M5 10.6a9.2 9.2 0 0 1 1.7-1.3"/><path d="M8.4 13.6a5 5 0 0 1 7.2-.2"/><circle cx="12" cy="18.1" r=".9" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-reticle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.2"/><path d="M12 2.5v3.6M12 17.9v3.6M2.5 12h3.6M17.9 12h3.6"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-depth" viewBox="0 0 24 24"><path d="M3 16.5c2.7-.6 3.8-8.5 7.6-8.5 3.7 0 4.1 6 7 4.6 1.6-.8 2.3-3.5 3.4-5.1"/><path d="M3 20h18"/></symbol>
+  </svg>
+
+  <div class="page">
+    <div class="topline" aria-hidden="true">
+      <span class="topline-l"><i class="topline-sq"></i>Open-source stereo vision toolkit</span>
+      <span class="topline-r">2eyes / optical workbench</span>
+    </div>
+
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 48 48" role="img" aria-label="2eyes 标志：两枚并排的镜头">
+          <defs>
+            <radialGradient id="bm-bg" cx=".5" cy=".15" r="1.05">
+              <stop offset="0" stop-color="#142a30"/><stop offset="1" stop-color="#070e11"/>
+            </radialGradient>
+            <linearGradient id="bm-ring-l" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#9bf7e2"/><stop offset="1" stop-color="#2fbfa0"/>
+            </linearGradient>
+            <linearGradient id="bm-ring-r" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#ffd694"/><stop offset="1" stop-color="#e78a2c"/>
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="46" height="46" rx="13" fill="url(#bm-bg)" stroke="rgba(148,200,198,.22)" stroke-width="1"/>
+          <path d="M8 24h32" stroke="rgba(148,200,198,.3)" stroke-width="1" stroke-dasharray="1.5 3"/>
+          <circle cx="15" cy="24" r="7" fill="rgba(4,10,12,.6)" stroke="url(#bm-ring-l)" stroke-width="2"/>
+          <circle cx="15" cy="24" r="3" fill="none" stroke="#5be9c6" stroke-width="1.2" opacity=".85"/>
+          <circle cx="15" cy="24" r="1.25" fill="#c4fbef"/>
+          <circle cx="33" cy="24" r="7" fill="rgba(4,10,12,.6)" stroke="url(#bm-ring-r)" stroke-width="2"/>
+          <circle cx="33" cy="24" r="3" fill="none" stroke="#ffb35c" stroke-width="1.2" opacity=".85"/>
+          <circle cx="33" cy="24" r="1.25" fill="#ffe4bd"/>
+          <path d="M8 11v-3h3M40 11v-3h-3M8 37v3h3M40 37v3h-3" fill="none" stroke="rgba(148,200,198,.35)" stroke-width="1.2" stroke-linecap="round"/>
+        </svg>
+        <div class="brand-copy">
+          <div class="brand-row">
+            <span class="brand-name"><span class="brand-two">2</span>eyes</span>
+            <span class="brand-badge">STEREO</span>
+          </div>
+          <p class="brand-sub">双目立体视觉工作台</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="topbar-stats" role="group" aria-label="设备状态">
+          <span class="mode-pill" id="modePill" data-mode="loading"><i class="mode-led" aria-hidden="true"></i><span id="modeText">连接中</span></span>
+          <div class="telemetry" role="group" aria-label="实时遥测">
+            <span class="tele-item"><i class="live-dot" aria-hidden="true"></i><span id="fpsText">— FPS</span></span>
+            <span class="tele-item" id="resText">— × —</span>
+            <span class="tele-item" id="baselineText">基线 —</span>
+          </div>
+        </div>
+        <button class="btn btn--accent" id="snapshotAll" type="button" data-snapshot="all" aria-label="下载合成快照，包含左目、右目与深度图" title="下载合成快照（左目 + 右目 + 深度图）">
+          <svg class="icon" aria-hidden="true"><use href="#i-stack"></use></svg>
+          <span>合成快照</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="offline-bar" id="offlineBar" role="alert" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-wifi-off"></use></svg>
+      <span><strong>服务离线</strong> · 正在自动重连，请确认 2eyes 服务仍在运行</span>
+      <span class="offline-hint">每秒重试一次</span>
+    </div>
+
+    <div class="status-error-bar" id="statusErrorBar" role="status" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+      <span><strong>服务提示</strong> · <span id="statusErrorText"></span></span>
+    </div>
+
+    <main class="workbench" id="main" tabindex="-1">
+      <div class="top-row">
+        <!-- 01 · 左目测距视图 -->
+        <section class="panel panel--left" aria-labelledby="leftTitle">
+          <header class="panel-head">
+            <div class="panel-heading">
+              <span class="panel-idx" aria-hidden="true">01</span>
+              <h2 class="panel-title" id="leftTitle">左目 <span class="title-dot">·</span> 测距视图</h2>
+              <span class="panel-micro" aria-hidden="true">LEFT / RECTIFIED</span>
+            </div>
+            <div class="panel-tools">
+              <span class="stream-chip" id="leftStreamChip" hidden><i class="chip-spin" aria-hidden="true"></i>画面重连中</span>
+              <button class="icon-btn" type="button" data-snapshot="left" aria-label="下载左目快照" title="下载左目快照">
+                <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="viewport" id="leftView" tabindex="0" role="application" aria-roledescription="测距视场" aria-label="左目测距画面：点击任意位置测距，或用方向键移动测点并按回车确认">
+            <img class="stream" id="leftImg" src="/stream/left" data-stream="/stream/left" alt="左目校正后的彩色实时画面" draggable="false" decoding="async">
+            <div class="fx" aria-hidden="true">
+              <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+              <span class="scan"></span>
+            </div>
+            <div class="marker" id="marker" data-state="valid" aria-hidden="true" hidden>
+              <span class="marker-pulse"></span>
+              <span class="marker-cross h"></span>
+              <span class="marker-cross v"></span>
+              <span class="marker-ring"></span>
+              <span class="marker-dot"></span>
+              <span class="marker-label" id="markerLabel" hidden></span>
+            </div>
+            <p class="view-hint" id="leftHint" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-reticle"></use></svg>
+              <span>点击画面任意位置测量距离</span>
+            </p>
+            <p class="view-notice" id="leftNotice" role="status" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+              <span><strong id="leftNoticeTitle">未标定</strong><span id="leftNoticeText"> · 深度与测距需先完成双目标定</span></span>
+            </p>
+          </div>
+
+          <p class="view-foot">
+            <span class="view-foot-item">像素坐标基于左目原始分辨率</span>
+            <span class="view-foot-item"><i class="kbd">↑</i><i class="kbd">↓</i><i class="kbd">←</i><i class="kbd">→</i> 微调测点 · <i class="kbd">Enter</i> 测量</span>
+          </p>
+        </section>
+
+        <!-- 02 · 测量结果与控制 -->
+        <aside class="panel panel--side" aria-labelledby="resultTitle">
+          <div class="side-top">
+            <header class="panel-head">
+              <div class="panel-heading">
+                <span class="panel-idx" aria-hidden="true">02</span>
+                <h2 class="panel-title" id="resultTitle">测量结果</h2>
+                <span class="panel-micro" aria-hidden="true">RANGING</span>
+              </div>
+              <div class="panel-tools">
+                <span class="lock-chip" id="lockChip" data-tone="idle" aria-hidden="true"><i></i><span id="lockText">STANDBY</span></span>
+              </div>
+            </header>
+
+            <p class="optics">
+              <span class="optics-item"><i>基线</i><b id="optBaseline">—</b></span>
+              <span class="optics-item"><i>焦距</i><b id="optFocal">—</b></span>
+              <span class="optics-item"><i>量程</i><b id="optMax">—</b></span>
+            </p>
+
+            <div class="readout" id="readout" data-tone="idle">
+              <span class="readout-cap" aria-hidden="true">斜距 RANGE / m</span>
+              <div class="readout-main">
+                <span class="readout-value" id="distanceValue">— —</span>
+                <span class="readout-unit" id="distanceUnit" hidden>m</span>
+              </div>
+              <p class="result-state" id="resultState" data-tone="idle">
+                <i class="state-spinner" aria-hidden="true"></i>
+                <span id="resultStateText">等待测量 · 点击左目画面</span>
+              </p>
+              <span class="readout-scale" aria-hidden="true"></span>
+            </div>
+
+            <dl class="metrics">
+              <div class="metric"><dt>视差<span class="metric-micro">DISPARITY</span></dt><dd><span id="mDisparity">—</span><span class="metric-unit">px</span></dd></div>
+              <div class="metric"><dt>深度 Z<span class="metric-micro">DEPTH</span></dt><dd><span id="mDepth">—</span><span class="metric-unit">m</span></dd></div>
+              <div class="metric"><dt>三维坐标 X · Y<span class="metric-micro">POINT</span></dt><dd><span id="mPoint">—</span><span class="metric-unit">m</span></dd></div>
+              <div class="metric"><dt>采样点数<span class="metric-micro">SAMPLES</span></dt><dd><span id="mSamples">—</span></dd></div>
+              <div class="metric"><dt>像素 (u, v)<span class="metric-micro">PIXEL</span></dt><dd><span id="mPixel">—</span><span class="metric-unit">px</span></dd></div>
+            </dl>
+          </div>
+
+          <div class="side-controls">
+            <div class="section-head">
+              <h3 class="section-title">控制</h3>
+              <span class="section-micro" aria-hidden="true">CONTROL</span>
+              <span class="control-msg" id="settingsMsg" role="status"></span>
+            </div>
+
+            <div class="fields">
+              <div class="field">
+                <label class="field-label" for="colormapSelect">伪彩映射</label>
+                <span class="select-wrap">
+                  <select id="colormapSelect" class="field-control" aria-label="深度图伪彩映射">
+                    <option value="turbo">Turbo</option>
+                    <option value="viridis">Viridis</option>
+                    <option value="plasma">Plasma</option>
+                    <option value="inferno">Inferno</option>
+                    <option value="jet">Jet</option>
+                    <option value="magma">Magma</option>
+                    <option value="rainbow">Rainbow</option>
+                    <option value="hot">Hot</option>
+                  </select>
+                  <svg class="select-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="m2.5 4.5 3.5 3.5 3.5-3.5"/></svg>
+                </span>
+              </div>
+              <div class="field">
+                <label class="field-label" for="maxDepthInput">最大深度 / m</label>
+                <input class="field-control field-control--num" id="maxDepthInput" type="number" min="0.5" max="20" step="0.1" inputmode="decimal" autocomplete="off" placeholder="—">
+              </div>
+            </div>
+
+            <div class="record-row">
+              <button class="btn btn--record" id="recordBtn" type="button" aria-pressed="false" aria-label="开始录制">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="recordLabel">开始录制</span>
+                <span class="rec-time" id="recordTime" aria-hidden="true" hidden>00:00</span>
+              </button>
+            </div>
+
+            <p class="record-path" id="recordPathLine" hidden>
+              <span class="record-path-k">保存路径</span>
+              <span class="record-path-v" id="recordPathText"></span>
+            </p>
+
+            <p class="control-note">更改即时生效 · 录制文件由服务端保存为 MP4</p>
+          </div>
+        </aside>
+      </div>
+
+      <div class="bottom-row">
+        <!-- 03 · 右目 -->
+        <section class="panel panel--right" aria-labelledby="rightTitle">
+          <header class="panel-head">
+            <div class="panel-heading">
+              <span class="panel-idx" aria-hidden="true">03</span>
+              <h2 class="panel-title" id="rightTitle">右目</h2>
+              <span class="panel-micro" aria-hidden="true">RIGHT / RECTIFIED</span>
+            </div>
+            <div class="panel-tools">
+              <span class="stream-chip" id="rightStreamChip" hidden><i class="chip-spin" aria-hidden="true"></i>画面重连中</span>
+              <button class="icon-btn" type="button" data-snapshot="right" aria-label="下载右目快照" title="下载右目快照">
+                <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="viewport viewport--static" id="rightView">
+            <img class="stream" id="rightImg" src="/stream/right" data-stream="/stream/right" alt="右目校正后的彩色实时画面" draggable="false" decoding="async">
+            <div class="fx" aria-hidden="true">
+              <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+              <span class="scan"></span>
+            </div>
+          </div>
+
+          <p class="sync-strip">
+            <span class="sync-item"><span class="sync-k">双目同步偏差</span><b class="sync-v" id="syncText">—</b></span>
+            <span class="sync-item sync-item--end"><span class="sync-k">已采集</span><b class="sync-v" id="framesText">—</b><span class="sync-k">帧</span></span>
+          </p>
+        </section>
+
+        <!-- 04 · 深度图 -->
+        <section class="panel panel--depth" id="depthPanel" aria-labelledby="depthTitle">
+          <header class="panel-head">
+            <div class="panel-heading">
+              <span class="panel-idx" aria-hidden="true">04</span>
+              <h2 class="panel-title" id="depthTitle">深度图 <span class="title-dot">·</span> 伪彩色</h2>
+              <span class="panel-micro" aria-hidden="true">DEPTH / FALSE COLOR</span>
+            </div>
+            <div class="panel-tools">
+              <span class="stream-chip" id="depthStreamChip" hidden><i class="chip-spin" aria-hidden="true"></i>画面重连中</span>
+              <button class="icon-btn" id="depthSnapshot" type="button" data-snapshot="depth" aria-label="下载深度图快照" title="下载深度图快照">
+                <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="viewport viewport--static" id="depthView">
+            <img class="stream" id="depthImg" src="/stream/depth" data-stream="/stream/depth" alt="伪彩色深度图实时画面，无效像素显示为黑色" draggable="false" decoding="async">
+            <div class="fx" aria-hidden="true">
+              <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+              <span class="scan"></span>
+            </div>
+            <div class="depth-off" id="depthOff" hidden>
+              <span class="depth-off-icon" aria-hidden="true"><svg class="icon"><use href="#i-depth"></use></svg></span>
+              <p class="depth-off-title">深度图不可用</p>
+              <p class="depth-off-sub" id="depthOffSub">完成双目标定后，这里会显示伪彩色深度图</p>
+            </div>
+          </div>
+
+          <div class="legend" id="legend" role="img" aria-label="深度色标：左端为近处 0 米，右端为最远量程">
+            <span class="legend-end"><b>近</b>0 m</span>
+            <span class="legend-track"><span class="legend-bar" id="legendBar"></span></span>
+            <span class="legend-end legend-end--far"><b>远</b><span id="legendMax">— m</span></span>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <p class="footer-tips">
+        <span class="tip-tag">TIP</span>
+        <span>点击左目画面测量距离 · 画面流中断后 2 秒自动重连 · 方向键微调测点，Enter 确认</span>
+      </p>
+      <p class="footer-meta">
+        <span id="versionText">2eyes —</span>
+        <span class="sep" aria-hidden="true">/</span>
+        <span>开源双目立体视觉工具包</span>
+      </p>
+    </footer>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <div class="sr-only" id="srAnnouncer" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <noscript>
+    <p class="noscript">此工作台需要启用 JavaScript，才能连接 2eyes 服务并显示实时画面与测量数据。</p>
+  </noscript>
+</body>
+</html>
