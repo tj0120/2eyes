@@ -7,6 +7,7 @@
 > Turn two ordinary USB webcams into a complete stereo vision pipeline:
 > **checkerboard calibration → rectification → SGBM depth → point cloud → click-to-measure → OpenCV window / live Web UI**.
 > Pure Python + OpenCV, with a standard-library web server and a built-in synthetic demo scene that needs no hardware.
+> v0.2 also supports the original **Orbbec Astra** structured-light camera as a native depth source via OpenNI2 (optional).
 
 ![2eyes web UI](docs/screenshot.png)
 
@@ -23,7 +24,8 @@
 - **OpenCV live window** — left / right / depth panels, click to measure, cycle colormap, snapshot (PNG), record (MP4).
 - **Web live preview** — MJPEG streams + JSON API, click on the left view to measure, change colormap / max depth, start/stop MP4 recording, download snapshots. Front-end has zero external dependencies.
 - **Demo source** — synthetic 640×480 stereo scene (textured wall at 1.6 m, moving ball at 0.6 m) with matching built-in calibration.
-- **Tested** — 103 pytest tests covering calibration, depth accuracy, point clouds, measurement, pipeline, HTTP API and CLI; GitHub Actions matrix for Python 3.10 / 3.11 / 3.12.
+- **Orbbec Astra native depth (optional)** — reads the 640×480@30fps depth stream and registered color stream of the original Astra over OpenNI2; **no checkerboard calibration and no stereo matching**. `--source astra` plugs straight into the live window, Web UI, click-to-measure, point clouds and recording; the UI switches to a two-panel color + depth layout. See [Orbbec Astra (optional)](#orbbec-astra-native-depth-optional).
+- **Tested** — 118 pytest tests covering calibration, depth accuracy, point clouds, measurement, pipeline, HTTP API, CLI and the Astra native-depth mode; GitHub Actions matrix for Python 3.10 / 3.11 / 3.12.
 
 ## Install
 
@@ -35,6 +37,7 @@ cd 2eyes
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"        # runtime only: pip install -e .
 # optional WLS filter (needs contrib): pip install -e ".[wls]"
+# optional Orbbec Astra native depth (needs OpenNI2 runtime, see below): pip install -e ".[astra]"
 ```
 
 ## Quick start without hardware
@@ -69,6 +72,28 @@ In the demo scene the ball is 0.60 m away and the wall is 1.60 m away — click 
    2eyes serve --left 0 --right 1 --calib calibration.json
    ```
 
+## Orbbec Astra native depth (optional)
+
+For the **original Orbbec Astra** (USB `2bc5:0401`, structured-light depth camera labeled "Astra"). It is not a stereo camera: depth is computed inside the device, so no checkerboard calibration or disparity matching is needed.
+
+![2eyes Astra native depth mode](docs/astra-screenshot.png)
+
+```bash
+pip install -e ".[astra]"     # openni==2.3.0 binding
+# Provide an OpenNI2 runtime directory at ~/.local/share/2eyes/astra/openni2
+# (or pass --openni-dist / set ASTRA_OPENNI2_DIST).
+2eyes serve --source astra    # Web UI: http://127.0.0.1:8737/  (mode pill: "Astra 原生深度")
+2eyes run --source astra      # OpenCV window: COLOR + DEPTH
+```
+
+- **Apple Silicon macOS**: Orbbec's official SDK v2 no longer supports the original Astra's legacy OpenNI protocol. Build a patched OpenNI2 arm64 runtime with the community project [2urn/orbbec-astra-apple-silicon](https://github.com/2urn/orbbec-astra-apple-silicon) (`./build.sh` produces `dist/`), then copy `dist/.` to `~/.local/share/2eyes/astra/openni2/`. This was verified on an M4 Pro with a real Astra (640×480 depth + color at ~30 fps).
+- **Linux x64 / Windows x64**: the Orbbec OpenNI2 SDK can be used the same way (not tested by this project yet).
+- **Intrinsics**: OpenNI2 does not expose factory calibration; 2eyes assumes `fx = fy = 520 px`, principal point at the image centre. Override with `--astra-focal` or pass a native-depth calibration JSON via `--calib`. Z and distance come from the sensor; focal length only affects X/Y and off-axis point-cloud accuracy.
+- **LED**: the indicator stays off until a depth stream is started — the light turning on after `--source astra` starts is expected.
+- **API differences**: `source`/`mode` are `"astra"`, `native_depth: true`, `baseline_m: null`; `/api/measure` returns the sensor depth directly with `disparity_px: null`; `/api/snapshot?view=all` is a 2-panel color + depth image; the right-view panel is hidden and `/stream/right` returns a placeholder.
+- `2eyes devices` still lists only UVC cameras; the Astra does not appear as an AVFoundation/UVC device.
+- The IR stream cannot be enabled together with depth on the tested firmware, so no auxiliary "right view" is shown.
+
 ## CLI overview
 
 | Command | Purpose |
@@ -79,7 +104,7 @@ In the demo scene the ball is 0.60 m away and the wall is 1.60 m away — click 
 | `2eyes serve` | Web live preview (`--host`, `--port 8737`, `--record-dir`, `--jpeg-quality`) |
 | `2eyes depth` | Offline image pair → depth PNG + PLY point cloud (`--measure U,V`) |
 
-Shared options: `--source {camera,demo}`, `--left/--right`, `--calib`, `--width/--height/--fps`, `--fourcc`, `--backend`, `--matcher {sgbm,bm}`, `--num-disparities`, `--block-size`, `--max-depth`, `--min-depth`, `--colormap`, `--wls`, `--no-depth`. Run `2eyes <command> --help` for details.
+Shared options: `--source {camera,demo,astra}`, `--left/--right`, `--calib`, `--width/--height/--fps`, `--fourcc`, `--backend`, `--matcher {sgbm,bm}`, `--num-disparities`, `--block-size`, `--max-depth`, `--min-depth`, `--colormap`, `--wls`, `--no-depth`; Astra-only: `--openni-dist`, `--astra-focal`. Run `2eyes <command> --help` for details.
 
 ## Web API
 
@@ -130,7 +155,7 @@ docs/          screenshot.png
 ## Testing
 
 ```bash
-pytest -q        # 103 tests, synthetic data only — no camera required
+pytest -q        # 118 tests; synthetic data, no camera required (real-Astra smoke test auto-skips)
 ```
 
 ## Known limitations
@@ -139,6 +164,7 @@ pytest -q        # 103 tests, synthetic data only — no camera required
 - Depth quality depends on texture, lighting and baseline; textureless regions produce holes and edges may have flying pixels.
 - Uncalibrated cameras show video only (no depth/measurement); the demo source uses synthetic calibration.
 - WLS filtering requires `opencv-contrib-python`.
+- The Astra native-depth mode was verified only on the original Astra (`2bc5:0401`); it needs the optional `openni` binding plus an OpenNI2 runtime (community arm64 build on Apple Silicon macOS), uses approximate default intrinsics (`fx=520 px`) and cannot run its IR stream alongside depth.
 - Alpha stage: no multi-camera arrays, SLAM or object detection yet.
 
 ## License

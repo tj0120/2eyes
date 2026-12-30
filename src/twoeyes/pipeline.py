@@ -19,7 +19,7 @@ from .calibration import Calibration
 from .cloud import depth_to_pointcloud
 from .depth import COLORMAPS, DepthConfig, DepthResult, StereoDepth, colorize_depth
 from .errors import TwoEyesError
-from .measure import Measurement, measure_pixel
+from .measure import Measurement, measure_depth_pixel, measure_pixel
 from .rectify import StereoRectifier
 
 
@@ -29,7 +29,7 @@ class ProcessedFrame:
 
     index: int
     left: np.ndarray
-    right: np.ndarray
+    right: np.ndarray | None   # 原生深度模式下可能为空（无第二视角）
     depth: DepthResult | None
     timestamp: float
     sync_ms: float
@@ -64,6 +64,12 @@ class LivePipeline:
             raise TwoEyesError(f"不支持的 colormap：{colormap!r}（可选：{', '.join(COLORMAPS)}）")
         self.source = source
         self.source_kind = str(getattr(source, "kind", "camera"))
+        #: 原生深度源（如 Orbbec Astra）直接提供深度图，跳过校正与立体匹配
+        self.native_depth = bool(getattr(source, "native_depth", False))
+        if self.native_depth and calibration is None:
+            calibration = getattr(source, "calibration", None)
+            if calibration is None:
+                raise TwoEyesError("原生深度源需要提供相机内参（Calibration.for_native_depth 或源对象的 calibration 属性）")
         self.calibration = calibration
         self.depth_config = depth_config or DepthConfig()
         self.depth_config.validate()
@@ -73,13 +79,18 @@ class LivePipeline:
             raise TwoEyesError("max_depth_m 必须为正数")
         self.max_depth_m = float(max_depth_m)
         self.colormap = colormap
-        self.rectifier: StereoRectifier | None = StereoRectifier(calibration) if calibration is not None else None
-        self.depth_engine: StereoDepth | None = (
-            StereoDepth(calibration, self.depth_config)
-            if calibration is not None and depth_enabled
-            else None
-        )
-        self.depth_enabled = self.depth_engine is not None
+        if self.native_depth:
+            self.rectifier: StereoRectifier | None = None
+            self.depth_engine: StereoDepth | None = None
+            self.depth_enabled = bool(depth_enabled)
+        else:
+            self.rectifier = StereoRectifier(calibration) if calibration is not None else None
+            self.depth_engine = (
+                StereoDepth(calibration, self.depth_config)
+                if calibration is not None and depth_enabled
+                else None
+            )
+            self.depth_enabled = self.depth_engine is not None
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -168,10 +179,24 @@ class LivePipeline:
                 self._cond.notify_all()
 
     def _process(self, frame: Any) -> ProcessedFrame:
-        left, right = frame.left, frame.right
-        if self.rectifier is not None:
-            left, right = self.rectifier.rectify(left, right)
-        depth = self.depth_engine.compute(left, right) if self.depth_engine is not None else None
+        if self.native_depth:
+            left = frame.color
+            right = getattr(frame, "aux", None)
+            if self.depth_enabled:
+                depth_arr = np.asarray(frame.depth, dtype=np.float32)
+                valid = np.asarray(frame.valid, dtype=bool) & np.isfinite(depth_arr) & (depth_arr > 0)
+                depth: DepthResult | None = DepthResult(
+                    disparity=np.zeros(depth_arr.shape, dtype=np.float32),
+                    depth=np.where(valid, depth_arr, 0.0).astype(np.float32),
+                    valid=valid,
+                )
+            else:
+                depth = None
+        else:
+            left, right = frame.left, frame.right
+            if self.rectifier is not None:
+                left, right = self.rectifier.rectify(left, right)
+            depth = self.depth_engine.compute(left, right) if self.depth_engine is not None else None
         now = time.monotonic()
         if self._last_time is not None and now > self._last_time:
             inst = 1.0 / (now - self._last_time)
@@ -222,7 +247,9 @@ class LivePipeline:
             dv = self.depth_visual(frame)
             return dv if dv is not None else placeholder
         if view == "all":
-            panels = [frame.left, frame.right]
+            panels = [frame.left]
+            if frame.right is not None:
+                panels.append(frame.right)
             dv = self.depth_visual(frame)
             if dv is not None:
                 panels.append(dv)
@@ -247,6 +274,8 @@ class LivePipeline:
             calibration = self.calibration
         if frame is None:
             return None
+        if self.native_depth:
+            return measure_depth_pixel(frame.depth, calibration, u, v, max_depth_m=max_depth, patch_radius=patch_radius)
         return measure_pixel(frame.depth, calibration, u, v, max_depth_m=max_depth, patch_radius=patch_radius)
 
     # ------------------------------------------------------------------ #
@@ -391,6 +420,8 @@ class LivePipeline:
 
     @property
     def mode(self) -> str:
+        if self.native_depth:
+            return "astra"
         if self.source_kind == "demo":
             return "demo"
         if self.calibration is not None:
@@ -406,12 +437,13 @@ class LivePipeline:
                 "ok": True,
                 "source": self.source_kind,
                 "mode": self.mode,
+                "native_depth": bool(self.native_depth),
                 "calibrated": calib is not None,
                 "depth_enabled": bool(self.depth_enabled),
                 "width": int(calib.image_size[0]) if calib is not None else (int(frame.left.shape[1]) if frame is not None else 0),
                 "height": int(calib.image_size[1]) if calib is not None else (int(frame.left.shape[0]) if frame is not None else 0),
                 "fps": round(float(self._fps), 2),
-                "baseline_m": round(float(calib.baseline_m), 6) if calib is not None else None,
+                "baseline_m": round(float(calib.baseline_m), 6) if (calib is not None and not self.native_depth) else None,
                 "focal_px": round(float(calib.focal_px), 3) if calib is not None else None,
                 "max_depth_m": round(float(self.max_depth_m), 3),
                 "colormap": self.colormap,

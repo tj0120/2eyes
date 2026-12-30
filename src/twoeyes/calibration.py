@@ -205,6 +205,9 @@ class Calibration:
     pattern: tuple[int, int] | None = None
     created: str = ""
     per_view_rms: list[float] = field(default_factory=list)
+    #: True 表示这组参数描述的是「原生深度相机」（如 Orbbec Astra，只有内参、没有基线），
+    #: 此时 T / baseline_m 为 0 也是合法的。
+    native_depth: bool = False
 
     # ------------------------------------------------------------------ #
     # 派生属性
@@ -247,6 +250,7 @@ class Calibration:
             "square_size_m": self.square_size_m,
             "pattern": list(self.pattern) if self.pattern else None,
             "created": self.created,
+            "native_depth": bool(self.native_depth),
         }
 
     # ------------------------------------------------------------------ #
@@ -272,10 +276,16 @@ class Calibration:
         self.P1 = _mat(self.P1, (3, 4), "P1")
         self.P2 = _mat(self.P2, (3, 4), "P2")
         self.Q = _mat(self.Q, (4, 4), "Q")
-        if self.P1[0, 0] <= 0 or not np.isfinite(self.baseline_m) or self.baseline_m <= 0:
+        if self.P1[0, 0] <= 0:
             raise CalibrationError("标定参数无效：焦距或基线必须为正数")
-        if not (np.isfinite(self.Q[3, 2]) and abs(self.Q[3, 2]) > 1e-12):
-            raise CalibrationError("标定参数无效：投影矩阵 Q 缺少基线信息")
+        if self.native_depth:
+            if self.P2[0, 0] <= 0 or not np.all(np.isfinite(self.Q)):
+                raise CalibrationError("标定参数无效：焦距或基线必须为正数")
+        else:
+            if not np.isfinite(self.baseline_m) or self.baseline_m <= 0:
+                raise CalibrationError("标定参数无效：焦距或基线必须为正数")
+            if not (np.isfinite(self.Q[3, 2]) and abs(self.Q[3, 2]) > 1e-12):
+                raise CalibrationError("标定参数无效：投影矩阵 Q 缺少基线信息")
 
     def to_dict(self) -> dict[str, Any]:
         def l(values: np.ndarray) -> Any:
@@ -302,6 +312,7 @@ class Calibration:
             "created": self.created,
             "baseline_m": self.baseline_m,
             "focal_px": self.focal_px,
+            "native_depth": bool(self.native_depth),
         }
 
     @classmethod
@@ -336,6 +347,7 @@ class Calibration:
                 pattern=tuple(data["pattern"]) if data.get("pattern") else None,
                 created=str(data.get("created", "")),
                 per_view_rms=[float(x) for x in data.get("per_view_rms", [])],
+                native_depth=bool(data.get("native_depth", False)),
             )
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             raise CalibrationError(f"标定文件缺少或含有非法字段：{exc}") from exc
@@ -385,6 +397,44 @@ class Calibration:
         right = np.asarray(points_right, np.float32).reshape(-1, 1, 2)
         out_right = cv2.undistortPoints(right, self.K2, self.d2, R=self.R2, P=self.P2[:, :3]).reshape(-1, 2)
         return out_left, out_right
+
+    # ------------------------------------------------------------------ #
+    # 原生深度相机（如 Orbbec Astra）的纯内参参数
+    # ------------------------------------------------------------------ #
+    @classmethod
+    def for_native_depth(
+        cls,
+        width: int = 640,
+        height: int = 480,
+        focal_px: float = 520.0,
+        cx: float | None = None,
+        cy: float | None = None,
+    ) -> "Calibration":
+        """构造原生深度相机（结构光 / ToF，深度由相机内部计算）的纯内参标定。
+
+        此类相机没有双目基线：``T = 0``，深度图以米为单位直接给出。参数用于
+        点云反投影与斜向距离计算；焦距/主点为近似值时可在 CLI 用 ``--astra-focal`` 覆盖。
+        """
+        if width <= 0 or height <= 0 or focal_px <= 0:
+            raise CalibrationError("原生深度相机参数必须为正数")
+        cx = width / 2.0 if cx is None else float(cx)
+        cy = height / 2.0 if cy is None else float(cy)
+        K = np.array([[focal_px, 0.0, cx], [0.0, focal_px, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        eye = np.eye(3, dtype=np.float64)
+        P = np.array([[focal_px, 0.0, cx, 0.0], [0.0, focal_px, cy, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=np.float64)
+        calib = cls(
+            image_size=(int(width), int(height)),
+            K1=K.copy(), d1=np.zeros(5), K2=K.copy(), d2=np.zeros(5),
+            R=eye.copy(), T=np.zeros((3, 1)),
+            R1=eye.copy(), R2=eye.copy(),
+            P1=P.copy(), P2=P.copy(), Q=np.eye(4),
+            roi1=(0, 0, int(width), int(height)),
+            roi2=(0, 0, int(width), int(height)),
+            created=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            native_depth=True,
+        )
+        calib.validate()
+        return calib
 
     # ------------------------------------------------------------------ #
     # 无硬件演示用标定

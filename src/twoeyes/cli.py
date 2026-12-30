@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 from . import __version__
+from .astra import DEFAULT_ASTRA_FOCAL_PX, AstraSource
 from .calibration import (
     Calibration,
     calibrate_from_corners,
@@ -77,6 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
             "               2eyes calibrate --live --left 0 --right 1 --pattern 9x6 --square 0.025\n"
             "               2eyes run --left 0 --right 1 --calib calibration.json\n"
             "               2eyes serve --left 0 --right 1 --calib calibration.json\n"
+            "  Astra 原生深度: 2eyes serve --source astra      # Orbbec Astra（OpenNI2，无需棋盘格标定）\n"
         ),
     )
     parser.add_argument("--version", action="version", version=f"2eyes {__version__}")
@@ -166,8 +168,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _add_source_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("数据源")
-    g.add_argument("--source", choices=["camera", "demo"], default="camera",
-                   help="输入源：camera 真实双摄（默认）/ demo 合成演示场景（无需硬件）")
+    g.add_argument("--source", choices=["camera", "demo", "astra"], default="camera",
+                   help="输入源：camera 双 USB 摄像头（默认）/ demo 合成演示场景 / astra Orbbec Astra 原生深度（需可选依赖 openni 与 OpenNI2 运行时）")
     g.add_argument("--left", type=int, default=0, help="左目摄像头索引（默认 0）")
     g.add_argument("--right", type=int, default=1, help="右目摄像头索引（默认 1）")
     g.add_argument("--calib", default=None,
@@ -180,6 +182,10 @@ def _add_source_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--demo-fps", type=float, default=24.0, help="演示场景帧率（默认 24）")
     g.add_argument("--demo-focal", type=float, default=DEMO_FOCAL_PX, help="演示场景焦距，像素（默认 520）")
     g.add_argument("--demo-baseline", type=float, default=DEMO_BASELINE_M, help="演示场景基线，米（默认 0.06）")
+    g.add_argument("--openni-dist", default=None,
+                   help="Astra 使用的 OpenNI2 运行时目录（默认读 $ASTRA_OPENNI2_DIST，否则 ~/.local/share/2eyes/astra/openni2）")
+    g.add_argument("--astra-focal", type=float, default=DEFAULT_ASTRA_FOCAL_PX,
+                   help="Astra 配准后相机的焦距，像素（默认 520；用于点云与斜向距离，需精确可自行覆盖）")
 
 
 def _add_depth_args(p: argparse.ArgumentParser) -> None:
@@ -213,6 +219,15 @@ def _depth_config_from_args(args: argparse.Namespace) -> DepthConfig:
 def _build_source_and_calibration(args: argparse.Namespace) -> tuple[Any, Calibration | None]:
     if args.width <= 0 or args.height <= 0:
         raise TwoEyesError("width / height 必须为正数")
+    if args.source == "astra":
+        source = AstraSource(
+            width=int(args.width), height=int(args.height), fps=float(args.fps),
+            openni_dist=getattr(args, "openni_dist", None),
+            focal_px=float(getattr(args, "astra_focal", DEFAULT_ASTRA_FOCAL_PX)),
+        )
+        if args.calib:
+            return source, Calibration.load(args.calib)
+        return source, source.calibration
     if args.source == "demo":
         try:
             scene = DemoScene(
@@ -443,7 +458,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         host, port = server.server_address[0], server.server_address[1]
         print(f"2eyes Web 预览已启动：http://{host}:{port}/")
         print(f"  输入源：{getattr(pipeline.source, 'describe', lambda: pipeline.source_kind)()}")
-        if pipeline.depth_engine is not None:
+        if pipeline.native_depth:
+            state = "已启用（Astra 原生深度 · OpenNI2）" if pipeline.depth_enabled else "未启用（--no-depth）"
+            print(f"  深度：{state}  内参焦距 {pipeline.calibration.focal_px:.1f} px")
+        elif pipeline.depth_engine is not None:
             print(f"  深度：已启用（{pipeline.depth_config.mode.upper()}，最大 {pipeline.max_depth_m:g} m）  基线 {pipeline.calibration.baseline_m * 1000:.1f} mm")
         else:
             print("  深度：未启用（未标定或使用了 --no-depth），Web 界面仅显示双目画面")

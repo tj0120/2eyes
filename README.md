@@ -7,6 +7,7 @@
 
 > 两个普通 USB 摄像头，一套完整闭环：**棋盘格标定 → 立体校正 → SGBM 深度 → 点云 → 点击测距 → OpenCV 窗口 / Web 实时预览**。
 > 纯 Python + OpenCV，标准库实现的 Web 服务，无硬件也能用内置合成场景一键体验。
+> v0.2 起还支持 **Orbbec Astra（初代）结构光深度相机** 作为原生深度源（OpenNI2，可选）。
 
 ![2eyes Web 实时预览界面](docs/screenshot.png)
 
@@ -39,7 +40,8 @@
 - **OpenCV 实时窗口**：左目 / 右目 / 深度伪彩三联显示，鼠标点击测距、切换配色、截图、录像。
 - **Web 实时预览界面**：`MJPEG` 三路视频流 + JSON API，浏览器中点击画面测距、切换配色与最大深度、录制 MP4、下载快照；前端零外部依赖，可离线使用。
 - **合成演示源**：内置 640×480 合成双目场景（1.6 m 纹理墙 + 0.6 m 摆动的彩色球），自带匹配的标定参数，没有相机也能完整跑通深度、测距、点云与 Web 预览。
-- **可测试**：103 项 pytest 测试，覆盖标定求解、深度精度、点云、测距、管线、HTTP API 与 CLI；GitHub Actions 在 Python 3.10 / 3.11 / 3.12 上运行。
+- **Orbbec Astra 原生深度（可选）**：通过 OpenNI2 读取初代 Astra 的 640×480@30fps 深度流与已配准彩色流，**无需棋盘格标定、不做立体匹配**；`--source astra` 直接接入实时窗口、Web 预览、点击测距、点云与录像，界面自动切换为「彩色画面 + 深度图」两路视图。详见 [Astra 原生深度相机](#astra-原生深度相机可选)。
+- **可测试**：118 项 pytest 测试，覆盖标定求解、深度精度、点云、测距、管线、HTTP API、CLI 与 Astra 原生深度模式；GitHub Actions 在 Python 3.10 / 3.11 / 3.12 上运行。
 
 ## 系统架构
 
@@ -57,6 +59,8 @@ flowchart LR
     K[Calibration<br/>calibration.json] --> D
     K --> E
     K --> F
+    N[Orbbec Astra<br/>OpenNI2 原生深度 + 彩色] --> H
+    N -. 内参 focal 520 px .-> F
 ```
 
 核心模块：
@@ -73,6 +77,7 @@ flowchart LR
 | `twoeyes.viewer` | `run_viewer`：OpenCV 交互窗口 |
 | `twoeyes.server` | `WebApp`、`TwoEyesHTTPServer`、`attach_pipeline_server`、`static/` 前端 |
 | `twoeyes.demo` | `DemoScene`：合成双目场景 |
+| `twoeyes.astra` | `AstraSource`：Orbbec Astra 原生深度源（OpenNI2，可选依赖 `openni`） |
 | `twoeyes.cli` | `2eyes` 命令行入口 |
 
 ## 安装
@@ -96,6 +101,9 @@ pip install -e ".[dev]"
 ```bash
 # WLS 视差滤波（--wls / use_wls=True）需要 contrib 模块
 pip install -e ".[wls]"            # 即 opencv-contrib-python
+
+# Orbbec Astra 初代原生深度相机（--source astra）需要 OpenNI 绑定；另需 OpenNI2 运行时，见下文
+pip install -e ".[astra]"          # 即 openni==2.3.0
 ```
 
 > 说明：`opencv-python` 自带 GUI，可弹出实时窗口；服务器环境只需 `pip install opencv-python-headless` 并可用 `2eyes serve`、`2eyes depth` 与全部库功能（实时窗口不可用，请用 Web 预览）。
@@ -200,6 +208,77 @@ OpenCV 窗口快捷键与鼠标操作：
 
 `run` 还支持 `--record out.mp4`（启动即自动录制）、`--no-depth`（只显示双目画面）、`--max-depth`、`--num-disparities`、`--block-size`、`--matcher bm`、`--wls`、`--colormap` 等参数。
 
+## Astra 原生深度相机（可选）
+
+> 适用于 **Orbbec Astra（初代）**：USB `2bc5:0401`，结构光深度相机（标签上的型号为 "Astra"）。
+> 它不是双目相机——深度由相机内部计算，所以 **不需要棋盘格标定、不计算视差**，直接使用相机给出的米制深度图。
+
+![2eyes Astra 原生深度模式](docs/astra-screenshot.png)
+
+| 项目 | 说明 |
+| --- | --- |
+| 输入源 | `--source astra`（自动使用 `640×480 @ 30 fps` 深度 + 彩色流；无第二视角） |
+| 测距 | 点击彩色画面任意像素，取邻域有效深度中值 → 深度 Z、X/Y 与直线距离；返回的 `disparity_px` 为 `null` |
+| 点云 / 录像 / 快照 | 与双摄模式一致；`view=all` 快照为「彩色 + 深度」两联图 |
+| 界面 | Web 模式标识变为 **Astra 原生深度**，隐藏「右目」面板与「视差」行；OpenCV 窗口显示 `COLOR + DEPTH` |
+| 指示灯 | 该相机**未推流时不亮灯**，开始深度推流后才会亮（实测确认，不亮并不代表故障） |
+
+### 1. 安装 Python 依赖
+
+```bash
+pip install -e ".[astra]"     # openni==2.3.0（OpenNI2 的 Python 绑定）
+```
+
+### 2. 准备 OpenNI2 运行时（只需一次）
+
+- **Linux x64 / Windows x64**（本项目尚未在这些平台实测）：可安装 Orbbec 官方 OpenNI2 SDK，再用 `--openni-dist` 或 `ASTRA_OPENNI2_DIST` 指向含 `libOpenNI2.so` / `OpenNI2.dll` 的运行时目录。
+- **macOS（Apple Silicon，M1–M4）**：Orbbec 官方 SDK v2 已不支持初代 Astra（传统 OpenNI 协议），可参考社区项目 [2urn/orbbec-astra-apple-silicon](https://github.com/2urn/orbbec-astra-apple-silicon) 的 OpenNI2 arm64 补丁与构建脚本自行编译（本机已验证可行）：
+
+  ```bash
+  # 1) 获取社区构建仓库（包含补丁 patches/openni2-apple-silicon-astra.patch 与 build.sh）
+  git clone https://github.com/2urn/orbbec-astra-apple-silicon.git
+  cd orbbec-astra-apple-silicon
+
+  # 2) 构建 patched OpenNI2 arm64（需要 Xcode Command Line Tools；build.sh 会编译 libusb 与 OpenNI2）
+  ./build.sh                        # 产物位于 ./dist/
+
+  # 3) 把运行时放到 2eyes 默认查找目录
+  mkdir -p ~/.local/share/2eyes/astra/openni2
+  cp -R dist/. ~/.local/share/2eyes/astra/openni2/
+
+  # 4) 回到 2eyes 仓库安装可选依赖
+  cd /path/to/2eyes && pip install -e ".[astra]"
+  ```
+
+  运行时目录也可用 `--openni-dist /path/to/openni2` 或环境变量 `ASTRA_OPENNI2_DIST` 指定（优先于默认目录）。
+
+### 3. 启动
+
+```bash
+# Web 实时预览（推荐）
+2eyes serve --source astra
+# 浏览器打开 http://127.0.0.1:8737/ ，状态显示「Astra 原生深度」，点击彩色画面测距
+
+# OpenCV 实时窗口
+2eyes run --source astra
+```
+
+### 4. 内参与精度说明
+
+OpenNI2 不暴露该相机的出厂内参。2eyes 使用 `fx = fy = 520 px`、主点位于图像中心的典型值（深度已配准到彩色视角），可通过 `--astra-focal`（如 `--astra-focal 570`）或传入自定义的原生深度内参 JSON（`--calib my_intrinsics.json`，格式参考 `Calibration.for_native_depth(...).to_dict()`）调整。**深度 Z 与距离来自相机本身**；焦距只影响 X/Y 与点云的横向精度，在画面中心附近几乎无影响。
+
+### 常见问题
+
+| 现象 | 处理 |
+| --- | --- |
+| 插上相机灯不亮 | 先确认 USB 已识别（`ioreg` 中可见 `ASTRA` / `ORBBEC`，或在系统报告 → USB 中看到 `ORBBEC Depth Sensor`）；**灯只在推流开始后亮**，未启动驱动时不亮属正常 |
+| `找不到 OpenNI2 运行时目录` | 用 `--openni-dist` 或 `ASTRA_OPENNI2_DIST` 指向含 `libOpenNI2.dylib`/`libOpenNI2.so` 的目录；确认已完成上面的构建 |
+| `Astra 需要可选依赖 openni` | `pip install -e ".[astra]"` |
+| `打开 Orbbec Astra 失败` | 确认相机未被其它程序（如 NiViewer / 社区查看器）占用；macOS 上试直接插电脑 USB 口而不是多级 Hub |
+| `2eyes devices` 看不到它 | 正常：`devices` 只列出 UVC 摄像头，Astra 走 OpenNI 协议，无需出现在 AVFoundation 列表中 |
+
+**限制**：只验证了初代 Astra（`2bc5:0401`）；Astra Pro / Mini 等其他 OpenNI 设备可能可用但未测试。不支持同时开启 IR 辅助流（原厂固件与深度流互斥），因此界面不显示「右目」。macOS 上依赖社区 OpenNI2 补丁；官方 SDK 仅提供 Windows / Linux / Android 旧版支持。
+
 ## 命令行参考
 
 ```
@@ -217,7 +296,7 @@ OpenCV 窗口快捷键与鼠标操作：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--source {camera,demo}` | `camera` | 真实双摄 / 合成演示场景 |
+| `--source {camera,demo,astra}` | `camera` | 双 USB 摄像头 / 合成演示场景 / Orbbec Astra 原生深度 |
 | `--left N` / `--right N` | `0` / `1` | 左右目摄像头索引 |
 | `--calib PATH` | 自动 | `camera` 默认查找 `./calibration.json`；`demo` 默认使用内置合成标定 |
 | `--width` / `--height` / `--fps` | 640 / 480 / 30 | 采集（或演示）分辨率与帧率 |
@@ -231,6 +310,8 @@ OpenCV 窗口快捷键与鼠标操作：
 | `--wls` | 关 | WLS 视差滤波（需 `opencv-contrib-python`） |
 | `--no-depth` | 关 | 关闭深度计算，仅显示双目视频 |
 | `--demo-fps` / `--demo-focal` / `--demo-baseline` | 24 / 520 / 0.06 | 合成场景帧率、焦距（px）、基线（m） |
+| `--openni-dist DIR` | 自动 | Astra 的 OpenNI2 运行时目录（`$ASTRA_OPENNI2_DIST` → `~/.local/share/2eyes/astra/openni2`） |
+| `--astra-focal PX` | 520 | Astra 配准后相机的焦距（像素），影响点云 / 斜向距离 |
 
 `serve` 额外参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8737`）、`--record-dir`（默认 `recordings`）、`--jpeg-quality`（30~95，默认 80）、`--verbose`。
 
@@ -271,6 +352,8 @@ curl -s -o snap.jpg "http://127.0.0.1:8737/api/snapshot?view=all"
 
 > ⚠️ 服务**没有鉴权**。默认绑定 `127.0.0.1` 仅本机可用；如确需局域网访问，请用 `--host 0.0.0.0` 并自行确认网络环境可信，切勿直接暴露到公网。
 
+> `--source astra` 时：`/api/status` 的 `source` 与 `mode` 为 `"astra"`、`native_depth: true`、`baseline_m: null`、`calibrated: true`；`/api/measure` 直接读取相机深度（`disparity_px` 为 `null`）；`/api/snapshot?view=all` 为「彩色 + 深度」两联图（1280×480）；`/stream/right` 返回占位图，前端会自动隐藏右目面板。
+
 ## 离线处理图像对
 
 ```bash
@@ -299,6 +382,8 @@ depth = f_x × B / d
 - `d`：左目到右目的水平视差（像素）
 
 由 `stereoRectify` 得到投影矩阵 `P1/P2` 与重投影矩阵 `Q`，`X = (u - c_x)·Z / f_x`、`Y = (v - c_y)·Z / f_y`、`Z` 为深度。测距结果给出的 `distance_m = √(X² + Y² + Z²)` 是目标到相机光心的直线距离，因此大于 `Z`（画面边缘尤其明显）。
+
+> `--source astra`（原生深度相机）不经过上述视差公式：`Z` 直接取自相机深度流，`X/Y` 用内参 `P1` 反算；因此不存在 `--num-disparities`、`--block-size`、WLS 等立体匹配参数的影响。
 
 ### 视差误差 → 深度误差
 
@@ -366,6 +451,22 @@ pipeline = LivePipeline(source, Calibration.load("calibration.json"))
 run_viewer(pipeline)                              # 或自行 pipeline.start() 后调用 latest()/measure()
 ```
 
+原生深度相机（Orbbec Astra）：
+
+```python
+from twoeyes.astra import AstraSource
+from twoeyes.pipeline import LivePipeline
+from twoeyes.depth import DepthConfig
+
+source = AstraSource()                       # 默认查找 ~/.local/share/2eyes/astra/openni2
+pipeline = LivePipeline(source, None, DepthConfig(max_depth_m=5.0))   # 自动使用 source.calibration
+pipeline.start()
+frame = pipeline.wait_next(None, timeout=5)  # frame.left=彩色, frame.depth=原生深度(米)
+print(pipeline.status()["mode"])             # "astra"
+print(pipeline.measure(320, 240).distance_m) # 米
+pipeline.close()
+```
+
 更多示例见 [`examples/demo_depth.py`](examples/demo_depth.py) 与 [`examples/live_dual_camera.py`](examples/live_dual_camera.py)。
 
 ## 项目结构
@@ -383,12 +484,14 @@ run_viewer(pipeline)                              # 或自行 pipeline.start() �
 │   ├── viewer.py         # OpenCV 实时窗口
 │   ├── server.py         # Web 服务（标准库 http.server + MJPEG + JSON API）
 │   ├── demo.py           # 合成双目演示场景与内置标定
+│   ├── astra.py          # Orbbec Astra 原生深度源（OpenNI2，可选）
 │   ├── cli.py            # 2eyes 命令行
 │   ├── errors.py         # 异常类型
 │   └── static/           # Web 前端（index.html / style.css / app.js）
-├── tests/                # 103 项 pytest 测试
+├── tests/                # 118 项 pytest 测试
 ├── examples/             # 可运行示例
-├── docs/screenshot.png   # Web 界面截图
+├── docs/screenshot.png   # Web 界面截图（双摄 / 演示模式）
+├── docs/astra-screenshot.png  # Web 界面截图（Astra 原生深度模式）
 ├── .github/workflows/    # GitHub Actions CI
 ├── pyproject.toml
 ├── LICENSE               # MIT
@@ -405,7 +508,8 @@ pytest -q
 ```
 
 - 测试全部使用合成数据与随机端口上的本地 HTTP 服务，**不需要真实摄像头**。
-- 覆盖内容：合成棋盘格检测与标定精度（基线误差 < 2 mm）、SGBM/BM 恒定视差平面精度、demo 场景深度（球 0.6 m / 墙 1.6 m）、点云过滤与 PLY 格式、测距与无效原因、管线录像/设置/错误处理、HTTP API 与 MJPEG 流、CLI 端到端。
+- 覆盖内容：合成棋盘格检测与标定精度（基线误差 < 2 mm）、SGBM/BM 恒定视差平面精度、demo 场景深度（球 0.6 m / 墙 1.6 m）、点云过滤与 PLY 格式、测距与无效原因、管线录像/设置/错误处理、HTTP API 与 MJPEG 流、CLI 端到端；Astra 原生深度模式（内参、原生深度测距、合成原生帧管线与 Web API、OpenNI2 路径解析、缺依赖报错）。
+- 真实 Astra 硬件的烟测（`test_real_astra_smoke`）在缺少 `openni` 绑定、OpenNI2 运行时或相机时自动跳过，因此 CI 与无硬件环境不受影响。
 - `.github/workflows/ci.yml` 在 Python 3.10 / 3.11 / 3.12 上运行 `pytest -q`（使用 `opencv-python-headless`）。
 
 欢迎参与贡献，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
@@ -416,11 +520,13 @@ pytest -q
 - 深度质量受纹理、光照、反光、遮挡与基线限制；弱纹理区域会出现空洞，边缘存在飞点（可使用 `--wls` 改善）。
 - 未标定时无法测距/生成点云（`run`/`serve` 会提示先标定）；`--source demo` 使用合成标定，仅用于体验与测试。
 - WLS 滤波需要 `opencv-contrib-python`，未安装时启用 `--wls` 会给出明确报错。
+- Astra 原生深度模式（`--source astra`）只验证了初代 Orbbec Astra（`2bc5:0401`）；依赖可选的 `openni` 绑定与 OpenNI2 运行时，Apple Silicon macOS 需自行编译社区 OpenNI2 arm64 补丁版本；内置相机内参为典型值（`fx=520 px`），需要精确点云时请用 `--astra-focal` 或自定义内参 JSON；不支持与其 IR 流同时使用。
 - Web 服务无鉴权，仅适合本机或可信局域网使用。
 - 项目处于 Alpha 阶段，API 与默认参数可能调整；暂不支持多相机阵列、SLAM、三维重建或目标检测。
 
 ## Roadmap
 
+- [x] Orbbec Astra 初代原生深度源（OpenNI2，`--source astra`）
 - [ ] 离线视频文件 / 视频对处理
 - [ ] Web 界面增加点云预览（Three.js）
 - [ ] WLS 之外更多视差后处理（引导滤波、置信度图）

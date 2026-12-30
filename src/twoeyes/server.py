@@ -91,7 +91,7 @@ class WebApp:
             raise TwoEyesError("JPEG 编码失败")
         return bytes(buf.tobytes())
 
-    def placeholder(self, frame: ProcessedFrame | None = None) -> np.ndarray:
+    def placeholder(self, frame: ProcessedFrame | None = None, view: str | None = None) -> np.ndarray:
         if frame is not None:
             width, height = int(frame.left.shape[1]), int(frame.left.shape[0])
         elif self.pipeline.calibration is not None:
@@ -99,15 +99,20 @@ class WebApp:
         else:
             width, height = 640, 480
         ready = self.pipeline.depth_enabled
-        key = (width, height, ready)
+        if view == "right" and getattr(self.pipeline, "native_depth", False):
+            key: tuple = (width, height, "no-second-view")
+            title, subtitle = "NO SECOND VIEW", "Astra native depth mode: color + depth only"
+        else:
+            key = (width, height, ready)
+            if ready:
+                title, subtitle = "WAITING FOR DEPTH", "depth has not produced a frame yet"
+            else:
+                title, subtitle = "NO DEPTH MAP", "calibrate the cameras first: 2eyes calibrate"
         with self._cache_lock:
             cached = self._placeholder_cache.get(key)
         if cached is not None:
             return cached
-        if ready:
-            img = _placeholder_image(width, height, "WAITING FOR DEPTH", "stereo matching has not produced a frame yet")
-        else:
-            img = _placeholder_image(width, height, "NO DEPTH MAP", "calibrate the cameras first: 2eyes calibrate")
+        img = _placeholder_image(width, height, title, subtitle)
         with self._cache_lock:
             self._placeholder_cache[key] = img
         return img
@@ -119,7 +124,7 @@ class WebApp:
                 return cached[1]
         image = self.pipeline.view_image(frame, view)
         if image is None:
-            image = self.placeholder(frame)
+            image = self.placeholder(frame, view=view)
         data = self._encode_jpeg(image)
         with self._cache_lock:
             self._jpeg_cache[view] = (frame.index, data)

@@ -10,11 +10,12 @@
     twoeyes.measure      像素级测距
     twoeyes.pipeline     采集 → 校正 → 深度 → 测距 的后台处理管线
     twoeyes.demo         合成双目场景（无硬件演示 / 测试）
+    twoeyes.astra        Orbbec Astra 原生深度源（可选，OpenNI2，结构光深度相机）
     twoeyes.viewer       OpenCV 实时窗口
     twoeyes.server       Web 实时预览服务（MJPEG + JSON API）
     twoeyes.cli          命令行入口 ``2eyes``
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["__version__"]

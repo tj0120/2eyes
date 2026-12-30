@@ -34,6 +34,25 @@ class CameraConfig:
 
 
 @dataclass
+class NativeDepthFrame:
+    """原生深度帧（如 Orbbec Astra）：彩色图 + 相机内部计算好的米制深度图。
+
+    使用原生深度源时，``LivePipeline`` 直接采用 ``depth``/``valid``，不再做立体匹配与校正。
+    """
+
+    color: np.ndarray            # BGR uint8 (H, W, 3)，已与深度配准
+    depth: np.ndarray            # float32 (H, W)，单位米；0 表示无效
+    valid: np.ndarray            # bool (H, W)
+    timestamp: float
+    aux: np.ndarray | None = None   # 可选辅助视图（如红外），显示在右目面板
+    sync_ms: float = 0.0
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return int(self.color.shape[1]), int(self.color.shape[0])
+
+
+@dataclass
 class StereoFrame:
     """一帧同步后的左右目图像（BGR）及其时间戳信息。"""
 
@@ -413,6 +432,6 @@ def list_cameras(max_index: int = 8, backend: str | None = None) -> list[dict[st
 
 
 __all__ = [
-    "CameraConfig", "CameraSource", "DemoSource", "StereoCameraSource", "StereoFrame",
+    "CameraConfig", "CameraSource", "DemoSource", "NativeDepthFrame", "StereoCameraSource", "StereoFrame",
     "create_source", "list_cameras", "DEMO_BASELINE_M", "DEMO_FOCAL_PX", "DEMO_HEIGHT", "DEMO_WIDTH",
 ]

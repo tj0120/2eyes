@@ -71,27 +71,31 @@ def _render(
     left = frame.left.copy()
     if measurement is not None:
         _draw_measurement(left, measurement, (left.shape[0], left.shape[1]))
-    panels: list[np.ndarray] = [left, frame.right]
+
+    native = pipeline.native_depth
+    panels: list[np.ndarray] = [left]
+    labels: list[str] = ["COLOR · registered" if native else "LEFT · rectified"]
+    if frame.right is not None:
+        panels.append(frame.right)
+        labels.append("RIGHT")
     dv = pipeline.depth_visual(frame)
     if dv is not None and state["show_depth"]:
         panels.append(dv)
+        labels.append(f"DEPTH · {pipeline.colormap} · max {pipeline.max_depth_m:g} m")
     h = panels[0].shape[0]
-    for i, p in enumerate(panels):
-        if p.shape[0] != h:
-            panels[i] = cv2.resize(p, (int(round(p.shape[1] * h / p.shape[0])), h))
+    for i, panel in enumerate(panels):
+        if panel.shape[0] != h:
+            panels[i] = cv2.resize(panel, (int(round(panel.shape[1] * h / panel.shape[0])), h))
     comp = np.hstack(panels)
 
-    lw = left.shape[1]
-    wh = left.shape[0]
-    _put_text(comp, "LEFT · rectified", (10, 24), 0.6, (235, 235, 235), 1)
-    _put_text(comp, "RIGHT", (lw + 10, 24), 0.6, (235, 235, 235), 1)
-    if dv is not None and state["show_depth"]:
-        _put_text(
-            comp, f"DEPTH · {pipeline.colormap} · max {pipeline.max_depth_m:g} m",
-            (2 * lw + 10, 24), 0.6, (235, 235, 235), 1,
-        )
-    elif not pipeline.depth_enabled:
-        _put_text(comp, "NO DEPTH", (lw + 10, wh - 16), 0.55, (60, 180, 255), 1)
+    lw, wh = left.shape[1], left.shape[0]
+    x = 0
+    for panel, label in zip(panels, labels):
+        _put_text(comp, label, (x + 10, 24), 0.6, (235, 235, 235), 1)
+        x += panel.shape[1]
+    if not pipeline.depth_enabled:
+        hint = "NO DEPTH · native depth camera" if native else "NO DEPTH"
+        _put_text(comp, hint, (lw + 10, wh - 16), 0.55, (60, 180, 255), 1)
 
     _put_text(comp, f"{frame.fps:5.1f} fps", (10, wh - 16), 0.55, (180, 255, 200), 1)
     _put_text(
@@ -104,7 +108,7 @@ def _render(
         txt = f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}"
         _put_text(comp, txt, (lw - 108, 24), 0.6, (80, 80, 255), 2)
         cv2.circle(comp, (lw - 124, 18), 6, (80, 80, 255), -1, cv2.LINE_AA)
-    if not pipeline.depth_enabled:
+    if not pipeline.depth_enabled and not native:
         _put_text(comp, "UNCALIBRATED", (lw - 140, wh - 16), 0.55, (60, 180, 255), 1)
     return comp
 

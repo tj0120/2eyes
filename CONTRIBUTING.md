@@ -14,7 +14,7 @@ pytest -q
 ```
 
 - 要求 Python ≥ 3.10、OpenCV ≥ 4.8、NumPy ≥ 1.24。
-- 测试只依赖合成图像与本地随机端口 HTTP 服务，**不需要真实摄像头或显示器**。在无显示环境可额外安装 `opencv-python-headless`（CI 即如此）。
+- 测试只依赖合成图像与本地随机端口 HTTP 服务，**不需要真实摄像头或显示器**。在无显示环境可额外安装 `opencv-python-headless`（CI 即如此）。Astra 真实硬件烟测在缺少 `openni` 绑定、OpenNI2 运行时或相机时自动跳过；调试 Astra 功能时可 `pip install -e ".[astra]"`。
 - 运行示例：`python examples/demo_depth.py out`；体验 Web 界面：`2eyes serve --source demo`。
 
 ## 代码约定

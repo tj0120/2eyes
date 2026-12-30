@@ -327,6 +327,26 @@ button, input, select { font: inherit; color: inherit; }
   box-shadow: 0 0 0 3px rgba(255, 107, 107, .14);
 }
 
+/* Astra 原生深度源：相机内部计算深度，界面只展示彩色 + 深度两路画面 */
+.mode-pill[data-mode="astra"] {
+  color: #a9dcff;
+  border-color: rgba(122, 199, 255, .4);
+  background: rgba(122, 199, 255, .07);
+}
+.mode-pill[data-mode="astra"] .mode-led {
+  background: #7ac7ff;
+  box-shadow: 0 0 0 3px rgba(122, 199, 255, .14), 0 0 12px rgba(122, 199, 255, .6);
+}
+body.mode-astra .panel--right { display: none; }
+/* 深度面板对齐到上方左侧测距视图的宽度，右侧留白（第二大列空置） */
+body.mode-astra .bottom-row { grid-template-columns: minmax(0, 1.95fr) minmax(320px, 1fr); }
+@media (max-width: 1099px) {
+  body.mode-astra .bottom-row { grid-template-columns: minmax(0, 1.75fr) minmax(310px, 1fr); }
+}
+@media (max-width: 999px) {
+  body.mode-astra .bottom-row { grid-template-columns: minmax(0, 1fr); }
+}
+
 .telemetry {
   display: flex;
   align-items: center;

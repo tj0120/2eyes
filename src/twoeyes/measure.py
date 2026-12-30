@@ -17,6 +17,7 @@ REASON_MESSAGES: dict[str, str] = {
     "out_of_range": "像素坐标超出图像范围",
     "no_disparity": "该位置没有有效视差，请换一个纹理丰富的位置",
     "too_far": "该位置超出最大测距距离",
+    "no_depth_value": "该位置没有有效深度值，请换一个位置或靠近目标",
 }
 
 
@@ -114,4 +115,57 @@ def measure_pixel(
         disparity_px=disp,
         point_m=(float(x), float(y), float(z)),
         samples=samples,
+    )
+
+
+def measure_depth_pixel(
+    result: DepthResult | None,
+    calibration: Calibration | None,
+    u: float,
+    v: float,
+    *,
+    max_depth_m: float | None = None,
+    patch_radius: int = 2,
+) -> Measurement:
+    """测量原生深度图（米制，如 Orbbec Astra）中像素 ``(u, v)`` 到相机光心的距离。
+
+    与 :func:`measure_pixel`（基于视差）不同，这里直接对深度邻域取中值（米），
+    再用相机内参反算 X、Y，得到欧氏距离。``disparity_px`` 在原生深度模式下为 ``None``。
+    """
+    if patch_radius < 0:
+        raise ValueError("patch_radius 不能为负数")
+    ui, vi = int(round(float(u))), int(round(float(v)))
+    if result is None or result.depth is None or result.depth.ndim != 2:
+        return Measurement(u=ui, v=vi, valid=False, reason="no_depth")
+    if calibration is None:
+        return Measurement(u=ui, v=vi, valid=False, reason="no_depth")
+    depth = np.asarray(result.depth, dtype=np.float32)
+    h, w = depth.shape
+    if not (0 <= ui < w and 0 <= vi < h):
+        return Measurement(u=ui, v=vi, valid=False, reason="out_of_range")
+    x0, x1 = max(0, ui - patch_radius), min(w, ui + patch_radius + 1)
+    y0, y1 = max(0, vi - patch_radius), min(h, vi + patch_radius + 1)
+    depth_patch = depth[y0:y1, x0:x1]
+    valid_patch = np.asarray(result.valid[y0:y1, x0:x1], dtype=bool) & np.isfinite(depth_patch) & (depth_patch > 0)
+    samples = int(valid_patch.sum())
+    if samples == 0:
+        return Measurement(u=ui, v=vi, valid=False, reason="no_depth_value")
+    z = float(np.median(depth_patch[valid_patch]))
+    fx = float(calibration.P1[0, 0])
+    fy = float(calibration.P1[1, 1]) if abs(calibration.P1[1, 1]) > 1e-12 else fx
+    cx = float(calibration.P1[0, 2])
+    cy = float(calibration.P1[1, 2])
+    if fx <= 0 or fy <= 0 or z <= 0:
+        return Measurement(u=ui, v=vi, valid=False, reason="no_depth_value", samples=samples)
+    x = (ui - cx) * z / fx
+    y = (vi - cy) * z / fy
+    distance = math.sqrt(x * x + y * y + z * z)
+    if not math.isfinite(distance) or distance <= 0:
+        return Measurement(u=ui, v=vi, valid=False, reason="no_depth_value", samples=samples)
+    if max_depth_m is not None and distance > float(max_depth_m):
+        return Measurement(u=ui, v=vi, valid=False, samples=samples, reason="too_far")
+    return Measurement(
+        u=ui, v=vi, valid=True,
+        distance_m=float(distance), depth_m=float(z),
+        disparity_px=None, point_m=(float(x), float(y), float(z)), samples=samples,
     )
