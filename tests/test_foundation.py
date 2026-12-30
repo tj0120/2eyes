@@ -156,7 +156,9 @@ def test_depthpro2_missing_dependency(monkeypatch):
 
 
 def test_lotus_requires_repo_or_deps(monkeypatch, tmp_path):
+    # 用临时 HOME 避免命中本机默认仓库（~/.local/share/2eyes/ai/Lotus），使测试结果与是否安装权重无关
     monkeypatch.delenv("LOTUS_REPO", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     est = LotusEstimator(lotus_repo=None)
     with pytest.raises(TwoEyesError, match=r"Lotus 需要"):
         est.load()

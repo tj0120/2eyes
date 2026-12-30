@@ -82,6 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  Astra 原生深度: 2eyes serve --source astra      # Orbbec Astra（OpenNI2，无需棋盘格标定）\n"
             "  单目 AI 深度:  2eyes serve --source mono --mono-model depthpro2-s   # 任意单摄像头 + Depth Pro 2\n"
             "  LingBot 增强:  2eyes serve --source astra --refine lingbot          # 深度补全（需 mdm + 权重）\n"
+            "  路线测试台:    2eyes lab                        # Web 测试台：逐一切换测试全部路线与技术组合\n"
         ),
     )
     parser.add_argument("--version", action="version", version=f"2eyes {__version__}")
@@ -187,6 +188,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--no-warmup", action="store_true", help="不做首次预热（首帧计时包含算子编译）")
     p_bench.add_argument("--json", dest="json_out", default=None, help="把逐帧与汇总结果写入 JSON 文件")
     p_bench.set_defaults(func=_cmd_bench)
+
+    # ---- lab（路线测试台） ---------------------------------------------- #
+    p_lab = sub.add_parser(
+        "lab",
+        help="路线测试台（Web）：在同一界面逐一切换测试各深度路线与技术组合",
+        description="启动带路线选择器的 Web 测试台：Depth Pro 2 / LingBot-Depth / Lotus / Astra 原生深度 / 双 USB SGBM 及其组合，每条路线都可实时预览、点击测距与录像。",
+    )
+    p_lab.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p_lab.add_argument("--port", type=int, default=8740, help="监听端口（默认 8740）")
+    p_lab.add_argument("--left", type=int, default=0, help="双 USB 路线的左目索引（默认 0）")
+    p_lab.add_argument("--right", type=int, default=1, help="双 USB 路线的右目索引（默认 1）")
+    p_lab.add_argument("--calib", default=None, help="双 USB 路线标定文件（默认 ./calibration.json）")
+    p_lab.add_argument("--width", type=int, default=640, help="分辨率宽（默认 640）")
+    p_lab.add_argument("--height", type=int, default=480, help="分辨率高（默认 480）")
+    p_lab.add_argument("--fps", type=float, default=30.0, help="采集帧率（默认 30）")
+    p_lab.add_argument("--fourcc", default=None, help="UVC 像素格式（如 MJPG）")
+    p_lab.add_argument("--openni-dist", default=None, help="Astra 的 OpenNI2 运行时目录")
+    p_lab.add_argument("--lingbot-model", default=None, help="LingBot-Depth 权重（HF ID / 本地 model.pt / 目录）")
+    p_lab.add_argument("--lingbot-level", type=int, default=9, help="LingBot-Depth 分辨率等级 3~9（默认 9）")
+    p_lab.add_argument("--lotus-repo", default=None, help="EnVision-Research/Lotus 仓库目录（默认 ~/.local/share/2eyes/ai/Lotus 或 $LOTUS_REPO）")
+    p_lab.add_argument("--lotus-model", default=None, help="Lotus 权重（HF ID / 本地目录）")
+    p_lab.add_argument("--mono-input", choices=["auto", "camera", "astra-color", "demo"], default="auto",
+                       help="单目 AI 路线的 RGB 输入：auto（优先 Astra 彩色，否则 UVC 摄像头）/ camera（UVC 摄像头）/ astra-color（Astra 彩色画面）/ demo（演示合成画面）")
+    p_lab.add_argument("--mono-camera", type=int, default=0, help="单目 AI 路线使用的 UVC 摄像头索引（默认 0）")
+    p_lab.add_argument("--max-depth", type=float, default=8.0, help="最大深度量程，米（默认 8.0）")
+    p_lab.add_argument("--record-dir", default="recordings", help="录像保存目录（默认 recordings）")
+    p_lab.add_argument("--jpeg-quality", type=int, default=80, help="JPEG 质量 30~95（默认 80）")
+    p_lab.add_argument("--verbose", action="store_true", help="打印 HTTP 访问日志")
+    p_lab.set_defaults(func=_cmd_lab)
 
     return parser
 
@@ -642,6 +672,52 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         )
         print(f"JSON 结果已写入：{out}")
     return 0
+
+
+# --------------------------------------------------------------------------- #
+# lab（路线测试台）
+# --------------------------------------------------------------------------- #
+def _cmd_lab(args: argparse.Namespace) -> int:
+    from .lab import LabConfig, RouteLab
+    from .server import TwoEyesHTTPServer, WebApp
+
+    cfg = LabConfig(
+        left=int(args.left), right=int(args.right), width=int(args.width), height=int(args.height),
+        fps=float(args.fps), fourcc=args.fourcc, calib=args.calib, openni_dist=args.openni_dist,
+        lingbot_model=args.lingbot_model, lingbot_level=int(args.lingbot_level),
+        lotus_repo=args.lotus_repo, lotus_model=args.lotus_model,
+        mono_input=str(args.mono_input), mono_camera=int(args.mono_camera),
+        max_depth_m=float(args.max_depth), record_dir=str(args.record_dir), jpeg_quality=int(args.jpeg_quality),
+    )
+    try:
+        lab = RouteLab(cfg)
+    except TwoEyesError as exc:
+        raise TwoEyesError(f"初始化测试台失败：{exc}") from exc
+    app = WebApp(lab, record_dir=args.record_dir, jpeg_quality=int(args.jpeg_quality))
+    app.lab = lab
+    server = None
+    try:
+        try:
+            server = TwoEyesHTTPServer((str(args.host), int(args.port)), app, verbose=bool(args.verbose))
+        except OSError as exc:
+            raise TwoEyesError(f"无法监听 {args.host}:{args.port}：{exc}（可换一个 --port）") from exc
+        host, port = server.server_address[0], server.server_address[1]
+        print(f"2eyes 路线测试台已启动：http://{host}:{port}/lab")
+        print(f"  单目 RGB 输入：{lab.public_config()['mono_input']}    量程：{cfg.max_depth_m:g} m")
+        for r in lab.routes():
+            mark = "✓" if r["available"] else "✗"
+            extra = "" if r["available"] else f"  — {r['reason']}"
+            print(f"  {mark} {r['id']:<22} {r['name']}{extra}")
+        print("  在页面左侧选择路线开始测试（同一时刻只运行一条路线）；按 Ctrl+C 停止")
+        try:
+            server.serve_forever(poll_interval=0.2)
+        except KeyboardInterrupt:
+            print("\n正在停止…")
+        return 0
+    finally:
+        if server is not None:
+            server.server_close()
+        lab.close()
 
 
 # --------------------------------------------------------------------------- #

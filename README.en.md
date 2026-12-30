@@ -10,6 +10,7 @@
 > v0.2 also supports the original **Orbbec Astra** structured-light camera as a native depth source via OpenNI2 (optional).
 > v0.3 adds optional **AI depth models**: Apple **Depth Pro 2** (monocular metric depth), **LingBot-Depth** (depth completion / refinement) and **Lotus** (diffusion-based affine depth, automatically aligned to Depth Pro 2's metric scale).
 > v0.4 adds research tooling: `2eyes bench` (accuracy / coverage / latency evaluation), asynchronous depth refinement (slow models no longer throttle the preview), RANSAC-robust affine alignment and tuning knobs. See [docs/ai-depth-models.md](docs/ai-depth-models.md) for principles, measurements and optimisation notes.
+> v0.5 adds the **Route Lab** (`2eyes lab`, Web page `/lab`): switch between every depth route and every combination in one UI — live preview, click-to-measure, recording, snapshots, status/latency/refinement progress and clear error states.
 
 ![2eyes web UI](docs/screenshot.png)
 
@@ -29,7 +30,8 @@
 - **Orbbec Astra native depth (optional)** — reads the 640×480@30fps depth stream and registered color stream of the original Astra over OpenNI2; **no checkerboard calibration and no stereo matching**. `--source astra` plugs straight into the live window, Web UI, click-to-measure, point clouds and recording; the UI switches to a two-panel color + depth layout. See [Orbbec Astra (optional)](#orbbec-astra-native-depth-optional).
 - **AI depth models (optional)** — **Apple Depth Pro 2** (`--source mono --mono-model depthpro2-s/b/l/h`): a single RGB camera gives metric depth, focal length is estimated automatically, works on Apple Silicon MPS (~0.07–0.10 s/frame for S on an M4 Pro); weights are under Apple's research-only AMLR licence. **LingBot-Depth** (`--refine lingbot`): completes and refines metric depth from RGB + raw depth (Astra, stereo, demo or mono), default public checkpoint v0.5 (Apache-2.0). **Lotus** (`--source mono --mono-model lotus --align-model depthpro2-s`): diffusion-based affine-invariant depth (a separate project, not Apple's), aligned per frame to Depth Pro 2 as a metric anchor.
 - **Evaluation & optimisation (v0.4)** — `2eyes bench` compares backends against sensor reference depth on identical frames (AbsRel, RMSE, δ1, median error, coverage, hole filling, latency, JSON output); asynchronous refinement keeps `--refine lingbot` preview at ~29 fps (blocking version: ~0.45 fps) and isolates refiner errors; RANSAC alignment reduced Lotus→Depth Pro 2 median scale-fit error from 7.3% to 5.5% on a real indoor frame; `--lingbot-level` and `--lotus-res` expose speed/quality trade-offs. Details in [docs/ai-depth-models.md](docs/ai-depth-models.md).
-- **Tested** — 147 pytest tests covering calibration, depth accuracy, point clouds, measurement, pipeline, HTTP API, CLI, Astra native depth, the AI model integrations and the bench tooling; GitHub Actions matrix for Python 3.10 / 3.11 / 3.12.
+- **Route Lab (v0.5)** — `2eyes lab` serves a dedicated test bench at `http://127.0.0.1:8740/lab` with 10 routes (6 single routes + 4 combinations). Switching stops the old pipeline and loads the new one in a background thread (single active route, camera/GPU exclusive, monotonic frame ids across routes). Each route offers live streams, click-to-measure, colormap/max-depth controls, MP4 recording, snapshots, telemetry (FPS, frames, model, refiner, refined_frames, errors) and restart; unavailable routes are greyed out with the exact reason. See [Route Lab](#route-lab).
+- **Tested** — 156 pytest tests covering calibration, depth accuracy, point clouds, measurement, pipeline, HTTP API, CLI, Astra native depth, the AI model integrations, the bench tooling and the Route Lab; GitHub Actions matrix for Python 3.10 / 3.11 / 3.12.
 
 ## Install
 
@@ -156,6 +158,23 @@ pip install --no-deps -e /path/to/2eyes
 
 `/api/status` adds `model`, `refiner` and `refiner_model`. For `--source mono`: `source`/`mode` are `"mono"`, `native_depth: true`, `baseline_m: null`, `calibrated: true` (focal length updated from the model). With `--refine lingbot`, refined depth is metric for measurement/point clouds on all sources.
 
+## Route Lab
+
+![2eyes Route Lab](docs/lab-screenshot.png)
+
+```bash
+2eyes lab                         # open http://127.0.0.1:8740/lab
+2eyes lab --mono-input demo       # no Astra/UVC: monocular routes use synthetic demo RGB frames
+```
+
+Routes: single — `demo` (synthetic stereo SGBM), `stereo` (dual USB SGBM, needs `calibration.json`), `astra` (Orbbec Astra native depth), `depthpro2-s`, `depthpro2-b` (Apple Depth Pro 2 monocular), `lotus+depthpro2-s` (Lotus affine depth aligned to Depth Pro 2-S); combinations — `astra+lingbot`, `stereo+lingbot`, `depthpro2-s+lingbot`, `depthpro2-b+lingbot`. Pick a route in the sidebar; the page shows the active route description, state (loading with elapsed time / running / failed with full error + restart button), live color/IR-less/depth panels (`/stream/left|right|depth`), measurement card, controls, and telemetry.
+
+- `--mono-input auto|camera|astra-color|demo` (default `auto`: use the Astra color stream when the OpenNI runtime is available, otherwise a UVC camera; `demo` = synthetic RGB for hardware-free testing).
+- Unavailable routes show why (missing calibration, missing Python packages, etc.); streams stay connected across route switches and the frontend reconnects when a route starts running.
+- Measured tips: `astra+lingbot` keeps ~29 fps preview with async LingBot refinement (2–5 s per refined frame); `depthpro2-s+lingbot` shares the MPS GPU between both models, so preview fps drops (~0.5 fps) while LingBot runs; Lotus takes ~15–18 s to load and ~4 s/frame; `depthpro2-s/b` run at ~13 / ~8 fps on demo RGB.
+- Options: `--host --port --left --right --calib --width --height --fps --fourcc --openni-dist --lingbot-model --lingbot-level --lotus-repo --lotus-model --mono-input --mono-camera --max-depth --record-dir --jpeg-quality --verbose`.
+- For quantitative comparison across routes on reference data use `2eyes bench` (see above and docs/ai-depth-models.md).
+
 ## CLI overview
 
 | Command | Purpose |
@@ -166,6 +185,7 @@ pip install --no-deps -e /path/to/2eyes
 | `2eyes serve` | Web live preview (`--host`, `--port 8737`, `--record-dir`, `--jpeg-quality`) |
 | `2eyes depth` | Offline image pair → depth PNG + PLY point cloud (`--measure U,V`) |
 | `2eyes bench` | Evaluate AI depth backends: accuracy / coverage / latency on a reference dataset (`--data DIR`, optional `--capture N`) |
+| `2eyes lab` | Route Lab Web UI: switch and test every single route and combination (default `http://127.0.0.1:8740/lab`) |
 
 Shared options: `--source {camera,demo,astra,mono}`, `--left/--right`, `--calib`, `--width/--height/--fps`, `--fourcc`, `--backend`, `--matcher {sgbm,bm}`, `--num-disparities`, `--block-size`, `--max-depth`, `--min-depth`, `--colormap`, `--wls`, `--no-depth`; Astra-only: `--openni-dist`, `--astra-focal`; AI models: `--mono-model`, `--align-model`, `--lotus-repo`, `--lotus-model`, `--refine {none,lingbot}`, `--lingbot-model`, `--lingbot-level`, `--lotus-res`. `bench` options: `--data`, `--capture`, `--models`, `--anchor`, `--max-frames`, `--focal`, `--min-depth`, `--max-depth`, `--json`, `--no-warmup`. Run `2eyes <command> --help` for details.
 
@@ -208,17 +228,17 @@ cloud.write_ply("cloud.ply")
 ## Project layout
 
 ```
-src/twoeyes/   calibration, capture, rectify, depth, cloud, measure, pipeline, viewer, server, demo, astra, foundation, benchmark, cli
+src/twoeyes/   calibration, capture, rectify, depth, cloud, measure, pipeline, viewer, server, demo, astra, foundation, benchmark, lab, cli
 src/twoeyes/static/  index.html, style.css, app.js
 tests/         pytest suite
 examples/      demo_depth.py, live_dual_camera.py
-docs/          screenshot.png, astra-screenshot.png, mono-screenshot.png, ai-depth-models.md
+docs/          screenshot.png, astra-screenshot.png, mono-screenshot.png, lab-screenshot.png, ai-depth-models.md
 ```
 
 ## Testing
 
 ```bash
-pytest -q        # 147 tests; synthetic data and fakes, no camera/GPU required (heavy model tests auto-skip)
+pytest -q        # 156 tests; synthetic data and fakes, no camera/GPU required (heavy model tests auto-skip)
 ```
 
 ## Known limitations
@@ -229,6 +249,7 @@ pytest -q        # 147 tests; synthetic data and fakes, no camera/GPU required (
 - WLS filtering requires `opencv-contrib-python`.
 - The Astra native-depth mode was verified only on the original Astra (`2bc5:0401`); it needs the optional `openni` binding plus an OpenNI2 runtime (community arm64 build on Apple Silicon macOS), uses approximate default intrinsics (`fx=520 px`) and cannot run its IR stream alongside depth.
 - AI depth models: weights and heavy dependencies are not bundled and download on first use; **Depth Pro 2 code and weights are under Apple's research-only licence (non-commercial)**; LingBot-Depth is heavy on MPS (~0.4 fps; CUDA recommended) and its **2.0 depth weights are not public yet** (v0.5 is integrated through the same interface); Lotus is not Apple's model, depends on specific diffusers/transformers versions and needs a metric anchor; monocular depth is an estimate and less accurate than calibrated stereo geometry.
+- Route Lab runs one route at a time (camera/GPU exclusive); monocular + LingBot combinations share the MPS GPU and can drop preview to ~0.5 fps while refinement runs; Lotus first load ~15–18 s and ~4 s/frame; stereo routes require `calibration.json` and two UVC cameras.
 - Alpha stage: no multi-camera arrays, SLAM or object detection yet.
 
 ## License

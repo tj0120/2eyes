@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "twoeyes"
-version = "0.4.0"
+version = "0.5.0"
 description = "2eyes — 开源双目摄像头立体视觉工具包：标定、校正、深度估计、点云、测距，带 OpenCV 实时窗口与 Web 预览"
 readme = "README.md"
 requires-python = ">=3.10"

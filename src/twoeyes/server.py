@@ -74,6 +74,8 @@ class WebApp:
         static_dir: str | Path | None = None,
     ) -> None:
         self.pipeline = pipeline
+        #: 若服务由 ``2eyes lab`` 启动，这里会挂载 :class:`twoeyes.lab.RouteLab` 管理器
+        self.lab: Any = None
         self.record_dir = Path(record_dir)
         self.jpeg_quality = int(max(30, min(95, int(jpeg_quality))))
         self.stream_max_fps = float(max(1.0, stream_max_fps))
@@ -117,12 +119,15 @@ class WebApp:
             self._placeholder_cache[key] = img
         return img
 
-    def _frame_jpeg(self, view: str, frame: ProcessedFrame) -> bytes:
+    def _frame_jpeg(self, view: str, frame: ProcessedFrame) -> bytes | None:
         with self._cache_lock:
             cached = self._jpeg_cache.get(view)
             if cached is not None and cached[0] == frame.index:
                 return cached[1]
         image = self.pipeline.view_image(frame, view)
+        if image is None and getattr(self.pipeline, "stream_stays_open", False):
+            # 路线切换瞬间的旧帧：不缓存占位图，避免新路线首帧被误判为已编码
+            return None  # type: ignore[return-value]
         if image is None:
             image = self.placeholder(frame, view=view)
         data = self._encode_jpeg(image)
@@ -221,6 +226,9 @@ class WebApp:
             body = json.dumps({"ok": False, "error": "尚无画面，请稍候再试"}, ensure_ascii=False).encode("utf-8")
             return 503, "application/json; charset=utf-8", body, ""
         data = self._frame_jpeg(view, frame)
+        if data is None:
+            body = json.dumps({"ok": False, "error": "路线正在切换，请稍后重试"}, ensure_ascii=False).encode("utf-8")
+            return 503, "application/json; charset=utf-8", body, ""
         filename = f"2eyes-{view}-{time.strftime('%Y%m%d-%H%M%S')}.jpg"
         return 200, "image/jpeg", data, filename
 
@@ -237,7 +245,9 @@ class WebApp:
         while True:
             frame = self.pipeline.wait_next(last_index, timeout=1.0)
             if frame is None:
-                if self.pipeline.error:
+                # 普通管线出错即结束流；路线测试台（可随时切换/重试路线）保持连接等待新帧
+                stays_open = bool(getattr(self.pipeline, "stream_stays_open", False))
+                if self.pipeline.error and not stays_open:
                     break
                 continue
             last_index = frame.index
@@ -245,7 +255,10 @@ class WebApp:
             if now < next_allowed:
                 continue
             next_allowed = now + min_interval
-            yield self._frame_jpeg(view, frame)
+            jpeg = self._frame_jpeg(view, frame)
+            if jpeg is None:
+                continue
+            yield jpeg
 
 
 class TwoEyesHTTPServer(ThreadingHTTPServer):
@@ -335,6 +348,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 self._serve_static("index.html")
+            elif path in ("/lab", "/lab/"):
+                self._serve_static("lab.html")
             elif path.startswith("/static/"):
                 self._serve_static(path[len("/static/"):])
             elif path == "/favicon.ico":
@@ -343,6 +358,21 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "version": __version__})
             elif path == "/api/status":
                 self._send_json(200, app.status())
+            elif path == "/api/lab/routes":
+                lab = getattr(app, "lab", None)
+                if lab is None:
+                    self._send_json(404, {"ok": False, "error": "当前服务未启用路线测试台（请用 `2eyes lab` 启动）"})
+                else:
+                    self._send_json(200, {"ok": True, "routes": lab.routes(), "config": lab.public_config()})
+            elif path == "/api/lab/status":
+                lab = getattr(app, "lab", None)
+                if lab is None:
+                    self._send_json(404, {"ok": False, "error": "当前服务未启用路线测试台（请用 `2eyes lab` 启动）"})
+                else:
+                    st = dict(lab.status())
+                    st["version"] = __version__
+                    st["ok"] = True
+                    self._send_json(200, st)
             elif path == "/api/measure":
                 raw_u = query.get("u", [None])[0]
                 raw_v = query.get("v", [None])[0]
@@ -403,6 +433,23 @@ class _RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/settings":
                 status, response = app.settings(payload)
                 self._send_json(status, response)
+            elif path == "/api/lab/select":
+                lab = getattr(app, "lab", None)
+                if lab is None:
+                    self._send_json(404, {"ok": False, "error": "当前服务未启用路线测试台（请用 `2eyes lab` 启动）"})
+                    return
+                if not isinstance(payload, dict) or not payload.get("route"):
+                    self._send_json(400, {"ok": False, "error": "请求体需要 {\"route\": \"<路线id>\"}"})
+                    return
+                try:
+                    st = lab.select(str(payload["route"]))
+                except TwoEyesError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                st = dict(st)
+                st["ok"] = True
+                st["version"] = __version__
+                self._send_json(200, st)
             else:
                 self._send_json(404, {"ok": False, "error": f"未找到：{path}"})
         except (BrokenPipeError, ConnectionResetError):

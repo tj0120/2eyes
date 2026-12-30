@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#050b0d">
+  <meta name="description" content="2eyes 路线测试台：逐一切换测试 Astra 原生深度、双目 SGBM、Depth Pro 2、LingBot-Depth、Lotus 及其组合。">
+  <title>2eyes · 路线测试台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Crect%20width='32'%20height='32'%20rx='8'%20fill='%23071013'/%3E%3Ccircle%20cx='10.5'%20cy='16'%20r='5'%20fill='none'%20stroke='%235be9c6'%20stroke-width='2'/%3E%3Ccircle%20cx='21.5'%20cy='16'%20r='5'%20fill='none'%20stroke='%23ffb35c'%20stroke-width='2'/%3E%3Ccircle%20cx='10.5'%20cy='16'%20r='1.4'%20fill='%235be9c6'/%3E%3Ccircle%20cx='21.5'%20cy='16'%20r='1.4'%20fill='%23ffb35c'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/lab.css">
+  <script src="/static/lab.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="/lab" aria-label="2eyes 路线测试台首页">
+        <svg class="brand-mark" viewBox="0 0 40 28" aria-hidden="true">
+          <circle cx="12" cy="14" r="9" fill="none" stroke="#5be9c6" stroke-width="2.2"/>
+          <circle cx="28" cy="14" r="9" fill="none" stroke="#ffb35c" stroke-width="2.2"/>
+          <circle cx="12" cy="14" r="2.6" fill="#5be9c6"/>
+          <circle cx="28" cy="14" r="2.6" fill="#ffb35c"/>
+        </svg>
+        <div>
+          <div class="brand-name">2eyes <span class="slash">/</span> <span class="lab-word">路线测试台</span></div>
+          <div class="brand-sub">ROUTE LAB · DEPTH PRO 2 / LINGBOT-DEPTH / LOTUS / ASTRA / STEREO</div>
+        </div>
+      </a>
+      <div class="top-meta">
+        <span class="pill" id="statePill" data-state="idle">未选择路线</span>
+        <span class="top-stat" id="fpsStat">— FPS</span>
+        <span class="top-stat" id="resStat">— × —</span>
+        <span class="top-stat model-stat" id="modelStat">—</span>
+        <a class="ghost-link" href="/" title="打开标准 2eyes 工作台（显示当前激活路线）">主工作台 ↗</a>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="sidebar" aria-label="测试路线列表">
+        <div class="side-head">
+          <h2>测试路线</h2>
+          <span class="side-note" id="monoInputNote">单目输入：—</span>
+        </div>
+        <div id="routeGroups" class="route-groups">
+          <div class="side-loading">正在读取路线列表…</div>
+        </div>
+        <div class="side-foot">
+          <p>同一时刻只运行一条路线，切换时旧路线自动停止。</p>
+          <p>定量评测（AbsRel / RMSE / δ1 / 延迟）：终端运行 <code>2eyes bench</code>。</p>
+        </div>
+      </aside>
+
+      <section class="workspace">
+        <div class="route-banner" id="routeBanner">
+          <div class="rb-main">
+            <div class="rb-title-row">
+              <span class="rb-badge" id="routeBadge">—</span>
+              <h2 id="routeName">请选择左侧一条路线开始测试</h2>
+            </div>
+            <p id="routeDesc">每条路线都是独立的实时管线：加载后即可预览、点击测距、录像、快照。</p>
+            <div class="rb-req" id="routeReq"></div>
+          </div>
+          <div class="rb-actions">
+            <button class="btn small" id="restartBtn" type="button" disabled title="重新加载当前路线（例如重试相机或模型）">重启路线</button>
+          </div>
+        </div>
+
+        <div class="state-banner" id="stateBanner" role="status" aria-live="polite" hidden>
+          <span class="spinner" id="stateSpinner" hidden aria-hidden="true"></span>
+          <span id="stateText"></span>
+        </div>
+
+        <div class="grid" id="grid">
+          <div class="panel view-panel" id="leftPanel">
+            <header class="panel-head">
+              <div class="ph-title"><span class="idx">01</span><h3 id="leftTitle">左目 · 测距视图</h3><span class="micro" id="leftMicro">LEFT / RECTIFIED</span></div>
+              <div class="tools"><button class="icon-btn" type="button" data-snap="left" disabled title="保存左视图快照">快照</button></div>
+            </header>
+            <div class="viewport" id="leftView" tabindex="0" role="button" aria-label="点击左视图任意位置测距，或按 Enter 测量画面中心">
+              <img id="leftImg" class="stream" alt="实时画面" draggable="false">
+              <div class="overlay">
+                <div class="marker" id="marker" hidden>
+                  <span class="ring"></span>
+                  <span class="mlabel" id="markerLabel"></span>
+                </div>
+              </div>
+              <div class="no-signal" id="noSignal" hidden><span id="noSignalText"></span></div>
+            </div>
+            <footer class="panel-foot">
+              <span id="leftFoot">像素坐标基于当前路线输入分辨率</span>
+              <span id="leftFootRight"></span>
+            </footer>
+          </div>
+
+          <aside class="panel side-panel" aria-label="测量结果与控制">
+            <header class="panel-head">
+              <div class="ph-title"><span class="idx">02</span><h3>测量结果</h3><span class="micro">RANGING</span></div>
+              <span class="chip" id="measureState" data-tone="idle">等待</span>
+            </header>
+            <div class="readout" aria-live="polite">
+              <span class="big" id="distanceValue">— —</span>
+              <span class="unit">m</span>
+            </div>
+            <div class="readout-sub" id="distanceSub">点击左侧画面测距</div>
+            <dl class="metrics">
+              <div><dt>深度 Z<span class="mm">DEPTH</span></dt><dd id="mDepth">—</dd></div>
+              <div id="disparityMetric"><dt>视差<span class="mm">DISPARITY</span></dt><dd id="mDisparity">—</dd></div>
+              <div><dt>三维 X · Y<span class="mm">POINT</span></dt><dd id="mPoint">—</dd></div>
+              <div><dt>采样点数<span class="mm">SAMPLES</span></dt><dd id="mSamples">—</dd></div>
+              <div><dt>像素 (u, v)<span class="mm">PIXEL</span></dt><dd id="mPixel">—</dd></div>
+            </dl>
+            <div class="controls">
+              <h4>控制</h4>
+              <div class="ctl-row">
+                <label>伪彩色映射
+                  <select id="colormapSelect">
+                    <option value="turbo">Turbo</option>
+                    <option value="viridis">Viridis</option>
+                    <option value="plasma">Plasma</option>
+                    <option value="inferno">Inferno</option>
+                    <option value="jet">Jet</option>
+                    <option value="magma">Magma</option>
+                    <option value="rainbow">Rainbow</option>
+                    <option value="hot">Hot</option>
+                  </select>
+                </label>
+                <label>最大深度 / m
+                  <input id="maxDepthInput" type="number" min="0.5" max="50" step="0.5" value="8" inputmode="decimal">
+                </label>
+              </div>
+              <div class="ctl-row">
+                <button class="btn danger" id="recordBtn" type="button" disabled>● 开始录制</button>
+                <span class="rec-time" id="recordTime" hidden>00:00</span>
+              </div>
+              <div class="path-line" id="recordPathLine" hidden>已保存：<span id="recordPathText"></span></div>
+              <div class="ctl-row snap-row">
+                <button class="btn small" type="button" data-snap="all" disabled>三联快照</button>
+                <button class="btn small" type="button" data-snap="depth" disabled>深度图</button>
+                <button class="btn small" type="button" data-snap="right" id="snapRightBtn" disabled>右目</button>
+              </div>
+              <div class="msg" id="controlMsg" role="status"></div>
+            </div>
+          </aside>
+
+          <div class="panel view-panel secondary" id="rightPanel">
+            <header class="panel-head">
+              <div class="ph-title"><span class="idx">03</span><h3 id="rightTitle">右目</h3><span class="micro">RIGHT / RECTIFIED</span></div>
+              <div class="tools"><button class="icon-btn" type="button" data-snap="right" disabled title="保存右视图快照">快照</button></div>
+            </header>
+            <div class="viewport">
+              <img id="rightImg" class="stream" alt="右目实时画面" draggable="false">
+              <div class="no-signal" id="rightNoSignal" hidden><span>该路线没有第二视角</span></div>
+            </div>
+            <footer class="panel-foot"><span id="rightFoot">—</span></footer>
+          </div>
+
+          <div class="panel view-panel secondary" id="depthPanel">
+            <header class="panel-head">
+              <div class="ph-title"><span class="idx">04</span><h3>深度图 · 伪彩色</h3><span class="micro">DEPTH / FALSE COLOR</span></div>
+              <div class="tools"><button class="icon-btn" type="button" data-snap="depth" disabled title="保存深度图快照">快照</button></div>
+            </header>
+            <div class="viewport">
+              <img id="depthImg" class="stream" alt="深度伪彩色实时画面" draggable="false">
+              <div class="no-signal" id="depthNoSignal" hidden><span>深度不可用</span></div>
+            </div>
+            <footer class="legend">
+              <span>近 0 m</span>
+              <div class="legend-bar" id="legendBar" aria-hidden="true"></div>
+              <span id="legendMax">远 8 m</span>
+            </footer>
+          </div>
+        </div>
+
+        <section class="telemetry" aria-label="路线运行状态">
+          <h4>运行状态</h4>
+          <div class="tele-grid" id="teleGrid"></div>
+        </section>
+
+        <footer class="foot">
+          <span>提示：Depth Pro 2 / Lotus 加载需要数秒（首次会下载权重）；LingBot-Depth 增强在后台运行，预览保持采集帧率，深度图按模型速率刷新。</span>
+          <span id="version">2eyes</span>
+        </footer>
+      </section>
+    </main>
+  </div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

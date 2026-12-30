@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import importlib.machinery
 import os
 import sys
 import time
@@ -484,12 +485,17 @@ class LotusEstimator:
                 "Lotus 需要 torch、torchvision、diffusers、transformers、accelerate："
                 "pip install torch torchvision diffusers transformers accelerate safetensors"
             ) from exc
-        if not self.lotus_repo:
+        repo_arg = self.lotus_repo or os.environ.get("LOTUS_REPO")
+        if not repo_arg:
+            default_repo = Path.home() / ".local/share/2eyes/ai/Lotus"
+            if (default_repo / "pipeline.py").is_file():
+                repo_arg = str(default_repo)
+        if not repo_arg:
             raise TwoEyesError(
                 "Lotus 需要官方仓库目录：git clone https://github.com/EnVision-Research/Lotus.git ，"
                 "然后用 --lotus-repo /path/to/Lotus（或设置环境变量 LOTUS_REPO）指定。"
             )
-        repo = Path(self.lotus_repo).expanduser().resolve()
+        repo = Path(repo_arg).expanduser().resolve()
         if not (repo / "pipeline.py").is_file():
             raise TwoEyesError(f"Lotus 仓库目录无效（缺少 pipeline.py）：{repo}")
         if str(repo) not in sys.path:
@@ -497,7 +503,10 @@ class LotusEstimator:
         try:
             import tensorboard  # noqa: F401
         except Exception:
-            sys.modules.setdefault("tensorboard", types.ModuleType("tensorboard"))
+            if "tensorboard" not in sys.modules:
+                stub = types.ModuleType("tensorboard")
+                stub.__spec__ = importlib.machinery.ModuleSpec("tensorboard", loader=None)
+                sys.modules["tensorboard"] = stub
         try:
             from pipeline import LotusDPipeline  # type: ignore
         except Exception as exc:
@@ -714,7 +723,12 @@ class MonocularSource:
         raw = self.camera.read(timeout=timeout)
         if raw is None:
             return None
-        frame = raw[0] if isinstance(raw, tuple) else raw
+        if hasattr(raw, "color"):
+            frame = raw.color          # AstraSource 等原生深度源：只取其彩色画面作为单目 RGB 输入
+        elif isinstance(raw, tuple):
+            frame = raw[0]
+        else:
+            frame = raw
         color_bgr = np.asarray(frame)
         if color_bgr.ndim == 2:
             color_bgr = cv2.cvtColor(color_bgr, cv2.COLOR_GRAY2BGR)
